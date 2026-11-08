@@ -10,6 +10,9 @@ properties pick up the new number when you rebuild.
 
 ## [Unreleased]
 
+- Right-clicking empty space in a folder no longer loads every file in it.
+  It opens the app with Add Files / Add Folder starting in that folder.
+
 - Running from source is a "(dev)" copy that runs alongside the installed app
   instead of handing its files to it, with its own taskbar entry. The
   right-click menu checkbox is hidden in dev copies.

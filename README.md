@@ -52,10 +52,11 @@ for what changed in each version and how to make a release.
 
 ## Explorer right-click menu
 
-Right-click in Explorer and choose **Vintage Lens Tagger** to open the app with
-those files already loaded:
+Right-click in Explorer and choose **Vintage Lens Tagger**:
 
-- **Empty space inside a folder** — loads that folder's CR3/DNG files.
+- **Empty space inside a folder** — opens the app without loading anything.
+  **Add Files...** and **Add Folder...** start in that folder, so you can
+  pick the files you want.
 - **A folder's icon** — loads the CR3/DNG files in that folder.
 - **Selected CR3/DNG files** — loads just those files.
 
@@ -63,8 +64,9 @@ On Windows 11 the entry is under **Show more options** (or press Shift+F10).
 Windows 11 only puts apps in the short top-level menu if they ship as a
 signed app package.
 
-If the app is already open, the files are added to that window instead of
-opening a new one. Subfolders aren't included.
+If the app is already open, it uses that window instead of opening a new one.
+Files are added to the list, and an empty-space right-click just moves the
+start folder. Subfolders aren't included.
 
 `install.ps1` turns the menu on. You can also turn it on or off in the
 installed app with the **Show in Explorer right-click menu** checkbox at the

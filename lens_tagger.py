@@ -298,15 +298,16 @@ def clean_cli_path(arg: str) -> str:
 # --------------------------------------------------------------------------
 
 class InstanceServer:
-    """Listens on a local socket for paths sent by later launches of the app.
+    """Listens on a local socket for requests sent by later launches of the app.
 
-    Received path lists are put on `self.inbox`; the Tk window polls it, since
-    Tk may only be touched from the main thread.
+    Each request is a dict {"paths": [...], "start_in": folder or None} put on
+    `self.inbox`; the Tk window polls it, since Tk may only be touched from
+    the main thread.
     """
 
     def __init__(self, sock: socket.socket):
         self.sock = sock
-        self.inbox: "queue.Queue[list[str]]" = queue.Queue()
+        self.inbox: "queue.Queue[dict]" = queue.Queue()
         threading.Thread(target=self._serve, daemon=True).start()
 
     @classmethod
@@ -338,16 +339,20 @@ class InstanceServer:
                         data += chunk
                     if not data.startswith(IPC_MAGIC):
                         continue
-                    paths = json.loads(data[len(IPC_MAGIC):].decode("utf-8"))
-                    if isinstance(paths, list):
-                        self.inbox.put([str(p) for p in paths])
+                    msg = json.loads(data[len(IPC_MAGIC):].decode("utf-8"))
+                    if isinstance(msg, dict):
+                        start_in = msg.get("start_in")
+                        self.inbox.put({
+                            "paths": [str(p) for p in msg.get("paths") or []],
+                            "start_in": str(start_in) if start_in else None,
+                        })
                     conn.sendall(b"OK")
             except (OSError, ValueError):
                 log.warning("Bad message from another instance:\n%s", traceback.format_exc())
 
 
-def send_to_running_instance(paths: list[str]) -> bool:
-    """Hand `paths` to the window that's already open. True if it took them."""
+def send_to_running_instance(paths: list[str], start_in: str | None = None) -> bool:
+    """Hand a request to the window that's already open. True if it took it."""
     if sys.platform == "win32":
         try:
             import ctypes
@@ -359,7 +364,8 @@ def send_to_running_instance(paths: list[str]) -> bool:
     try:
         with socket.create_connection((IPC_HOST, IPC_PORT), timeout=2) as conn:
             conn.settimeout(5)
-            conn.sendall(IPC_MAGIC + json.dumps(paths).encode("utf-8"))
+            msg = {"paths": paths, "start_in": start_in}
+            conn.sendall(IPC_MAGIC + json.dumps(msg).encode("utf-8"))
             conn.shutdown(socket.SHUT_WR)
             return conn.recv(16) == b"OK"
     except OSError:
@@ -372,11 +378,13 @@ def send_to_running_instance(paths: list[str]) -> bool:
 
 CONTEXT_MENU_VERB = "VintageLensTagger"
 CONTEXT_MENU_KEYS = (
-    # (registry path under HKCU\Software\Classes, argument placeholder)
-    (r"Directory\Background\shell", "%V"),  # empty space inside a folder
-    (r"Directory\shell", "%1"),  # a folder's icon
-    (r"SystemFileAssociations\.cr3\shell", "%1"),  # selected CR3 files
-    (r"SystemFileAssociations\.dng\shell", "%1"),  # selected DNG files
+    # (registry path under HKCU\Software\Classes, arguments)
+    # Empty space inside a folder: open the app with the file pickers
+    # starting in that folder, but don't load any files.
+    (r"Directory\Background\shell", '--start-in "%V"'),
+    (r"Directory\shell", '"%1"'),  # a folder's icon: load its files
+    (r"SystemFileAssociations\.cr3\shell", '"%1"'),  # selected CR3 files
+    (r"SystemFileAssociations\.dng\shell", '"%1"'),  # selected DNG files
 )
 
 
@@ -401,14 +409,14 @@ def is_context_menu_registered() -> bool:
         return False
     import winreg
     prefix, _ = app_launch_command()
-    for base, placeholder in CONTEXT_MENU_KEYS:
+    for base, menu_args in CONTEXT_MENU_KEYS:
         key = rf"Software\Classes\{base}\{CONTEXT_MENU_VERB}\command"
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
                 value, _ = winreg.QueryValueEx(k, "")
         except OSError:
             return False
-        if value != f'{prefix} "{placeholder}"':
+        if value != f"{prefix} {menu_args}":
             return False
     return True
 
@@ -425,7 +433,7 @@ def _notify_shell_of_change():
 def register_context_menu():
     import winreg
     prefix, icon = app_launch_command()
-    for base, placeholder in CONTEXT_MENU_KEYS:
+    for base, menu_args in CONTEXT_MENU_KEYS:
         verb_key = rf"Software\Classes\{base}\{CONTEXT_MENU_VERB}"
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, verb_key) as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, APP_NAME)
@@ -436,7 +444,7 @@ def register_context_menu():
                 # own launch; the single-instance server gathers them.
                 winreg.SetValueEx(k, "MultiSelectModel", 0, winreg.REG_SZ, "Player")
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, verb_key + r"\command") as k:
-            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'{prefix} "{placeholder}"')
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f"{prefix} {menu_args}")
     _notify_shell_of_change()
     log.info("Registered Explorer right-click menu: %s", prefix)
 
@@ -595,7 +603,8 @@ class LensPickerDialog(tk.Toplevel):
 
 class CR3LensTagger(tk.Tk):
     def __init__(self, instance_server: InstanceServer | None = None,
-                 initial_paths: list[str] | None = None):
+                 initial_paths: list[str] | None = None,
+                 start_in: str | None = None):
         super().__init__()
         self.instance_server = instance_server
         self._pending_paths: list[str] = []
@@ -647,6 +656,8 @@ class CR3LensTagger(tk.Tk):
         else:
             log.warning("exiftool not found on PATH and no saved location in config.")
 
+        if start_in:
+            self._set_start_folder(start_in)
         if initial_paths:
             # Same short wait as forwarded paths, so a multi-file right-click
             # (one launch per file) is added and auto-filled as one batch.
@@ -661,10 +672,13 @@ class CR3LensTagger(tk.Tk):
         got_message = False
         while True:
             try:
-                self._pending_paths.extend(self.instance_server.inbox.get_nowait())
-                got_message = True
+                msg = self.instance_server.inbox.get_nowait()
             except queue.Empty:
                 break
+            got_message = True
+            if msg["start_in"]:
+                self._set_start_folder(msg["start_in"])
+            self._pending_paths.extend(msg["paths"])
         if got_message:
             self._bring_to_front()
             # Selecting many files in Explorer sends one message per file;
@@ -673,6 +687,15 @@ class CR3LensTagger(tk.Tk):
                 self.after_cancel(self._pending_flush_id)
             self._pending_flush_id = self.after(300, self._flush_pending_paths)
         self.after(150, self._poll_instance_inbox)
+
+    def _set_start_folder(self, folder: str):
+        """Point Add Files / Add Folder at `folder` without loading anything."""
+        if not Path(folder).is_dir():
+            log.info("Start folder %s doesn't exist; ignoring", folder)
+            return
+        self._remember_dir(folder)
+        log.info("Start folder set to %s", folder)
+        self._log(f"Add Files / Add Folder will open in {folder}")
 
     def _flush_pending_paths(self):
         self._pending_flush_id = None
@@ -1480,8 +1503,16 @@ def main(argv: list[str] | None = None):
             sys.exit(1)
         return
 
-    paths = [clean_cli_path(a) for a in args if a.strip()]
-    log.info("Launched with paths: %s", paths)
+    start_in = None
+    paths = []
+    rest = iter(args)
+    for arg in rest:
+        if arg == "--start-in":
+            folder = next(rest, "")
+            start_in = clean_cli_path(folder) if folder.strip() else None
+        elif arg.strip():
+            paths.append(clean_cli_path(arg))
+    log.info("Launched with paths: %s, start folder: %s", paths, start_in)
 
     # Become the one open window, or hand our paths to the one already open.
     # When many files are right-clicked at once Explorer starts one copy per
@@ -1490,7 +1521,7 @@ def main(argv: list[str] | None = None):
     server = InstanceServer.try_start()
     if server is None:
         for _ in range(25):
-            if send_to_running_instance(paths):
+            if send_to_running_instance(paths, start_in):
                 log.info("Handed paths to the running window; exiting")
                 return
             server = InstanceServer.try_start()
@@ -1503,7 +1534,7 @@ def main(argv: list[str] | None = None):
     try:
         enable_windows_dpi_awareness()
         set_windows_app_id()
-        app = CR3LensTagger(instance_server=server, initial_paths=paths)
+        app = CR3LensTagger(instance_server=server, initial_paths=paths, start_in=start_in)
         app.mainloop()
     except Exception as exc:
         log.critical("Fatal error during startup:\n%s", traceback.format_exc())
