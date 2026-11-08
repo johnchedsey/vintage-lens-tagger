@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-CR3 / DNG Lens Tagger
-----------------------
+Vintage Lens Tagger
+-------------------
 A small GUI tool for batch-writing lens metadata (Focal Length, Lens Maker,
 Lens Model) into Canon CR3 and DNG RAW files shot with non-electronic
 (manual/vintage) lenses.
@@ -10,7 +10,13 @@ Requires: exiftool (https://exiftool.org) available on PATH, or point the
 tool at exiftool.exe manually (this location is remembered between runs).
 
 Usage:
-    python lens_tagger.py
+    python lens_tagger.py [FOLDER_OR_FILE ...]
+    python lens_tagger.py --register     (add to Explorer right-click menu)
+    python lens_tagger.py --unregister   (remove it again)
+
+Folders passed on the command line have their CR3/DNG files added; files are
+added directly. Only one window runs at a time: launching again (e.g. from
+the Explorer right-click menu) hands the paths to the window already open.
 
 Logs (including full tracebacks for any crash) are written to:
     %APPDATA%\\CR3LensTagger\\logs\\cr3_lens_tagger.log   (Windows)
@@ -26,6 +32,10 @@ import re
 import subprocess
 import sys
 import shutil
+import socket
+import queue
+import threading
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +44,8 @@ import tkinter.font
 import tkinter.simpledialog
 from tkinter import ttk, filedialog, messagebox
 
-APP_NAME = "CR3 / DNG Lens Tagger"
+APP_NAME = "Vintage Lens Tagger"
+# Settings folder keeps its original name so existing presets/config carry over.
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / "CR3LensTagger"
 PRESETS_FILE = CONFIG_DIR / "presets.json"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -42,6 +53,18 @@ LOG_DIR = CONFIG_DIR / "logs"
 LOG_FILE = LOG_DIR / "cr3_lens_tagger.log"
 
 RAW_EXTENSIONS = ("*.CR3", "*.cr3", "*.DNG", "*.dng")
+RAW_SUFFIXES = (".cr3", ".dng")
+
+# Folder holding bundled resources: PyInstaller's unpack dir when frozen,
+# otherwise the folder this script lives in.
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+ICON_FILE = RESOURCE_DIR / "assets" / "app.ico"
+
+# Local socket used to keep a single window open: later launches send their
+# paths here instead of opening another window.
+IPC_HOST = "127.0.0.1"
+IPC_PORT = 47813
+IPC_MAGIC = b"VintageLensTagger/1\n"
 
 # Shown in a field when the selected files have different existing values
 # for that tag. Applying with this value left in place skips writing that
@@ -227,6 +250,196 @@ def enable_windows_dpi_awareness():
         log.warning("Could not enable DPI awareness:\n%s", traceback.format_exc())
 
 
+def set_windows_app_id():
+    """Give the app its own taskbar identity (own icon/grouping, not Python's)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VintageLensTagger")
+    except Exception:
+        log.warning("Could not set AppUserModelID:\n%s", traceback.format_exc())
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+def clean_cli_path(arg: str) -> str:
+    """Undo a Windows quoting quirk in paths passed by Explorer.
+
+    For a drive root Explorer runs `app.exe "D:\\"`, and the backslash before
+    the closing quote escapes it, so the argument arrives as `D:"`.
+    """
+    arg = arg.strip()
+    if arg.endswith('"'):
+        arg = arg.rstrip('"')
+        if len(arg) == 2 and arg[1] == ":":
+            arg += "\\"
+    return arg
+
+
+# --------------------------------------------------------------------------
+# Single instance: one window, later launches hand it their paths
+# --------------------------------------------------------------------------
+
+class InstanceServer:
+    """Listens on a local socket for paths sent by later launches of the app.
+
+    Received path lists are put on `self.inbox`; the Tk window polls it, since
+    Tk may only be touched from the main thread.
+    """
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.inbox: "queue.Queue[list[str]]" = queue.Queue()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    @classmethod
+    def try_start(cls) -> "InstanceServer | None":
+        """Claim the port; returns None if another instance already holds it."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # Stops a second process binding the same port on Windows.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            sock.bind((IPC_HOST, IPC_PORT))
+            sock.listen(128)
+        except OSError:
+            sock.close()
+            return None
+        return cls(sock)
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                with conn:
+                    conn.settimeout(5)
+                    data = b""
+                    while chunk := conn.recv(65536):
+                        data += chunk
+                    if not data.startswith(IPC_MAGIC):
+                        continue
+                    paths = json.loads(data[len(IPC_MAGIC):].decode("utf-8"))
+                    if isinstance(paths, list):
+                        self.inbox.put([str(p) for p in paths])
+                    conn.sendall(b"OK")
+            except (OSError, ValueError):
+                log.warning("Bad message from another instance:\n%s", traceback.format_exc())
+
+
+def send_to_running_instance(paths: list[str]) -> bool:
+    """Hand `paths` to the window that's already open. True if it took them."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            # We were just launched by Explorer, so we may bring windows to
+            # the front; pass that right on so the open window can raise itself.
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        except Exception:
+            pass
+    try:
+        with socket.create_connection((IPC_HOST, IPC_PORT), timeout=2) as conn:
+            conn.settimeout(5)
+            conn.sendall(IPC_MAGIC + json.dumps(paths).encode("utf-8"))
+            conn.shutdown(socket.SHUT_WR)
+            return conn.recv(16) == b"OK"
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
+# Explorer right-click menu (per-user registry entries, no admin needed)
+# --------------------------------------------------------------------------
+
+CONTEXT_MENU_VERB = "VintageLensTagger"
+CONTEXT_MENU_KEYS = (
+    # (registry path under HKCU\Software\Classes, argument placeholder)
+    (r"Directory\Background\shell", "%V"),  # empty space inside a folder
+    (r"Directory\shell", "%1"),  # a folder's icon
+    (r"SystemFileAssociations\.cr3\shell", "%1"),  # selected CR3 files
+    (r"SystemFileAssociations\.dng\shell", "%1"),  # selected DNG files
+)
+
+
+def app_launch_command() -> tuple[str, str]:
+    """(command prefix, icon path) for launching this app from Explorer."""
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        return f'"{exe}"', exe
+    # Running from source: use pythonw so no console window appears.
+    python = Path(sys.executable)
+    pythonw = python.with_name("pythonw.exe")
+    if pythonw.exists():
+        python = pythonw
+    script = Path(__file__).resolve()
+    icon = str(ICON_FILE) if ICON_FILE.exists() else str(python)
+    return f'"{python}" "{script}"', icon
+
+
+def is_context_menu_registered() -> bool:
+    """True if the menu entries exist and point at this copy of the app."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+    prefix, _ = app_launch_command()
+    for base, placeholder in CONTEXT_MENU_KEYS:
+        key = rf"Software\Classes\{base}\{CONTEXT_MENU_VERB}\command"
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                value, _ = winreg.QueryValueEx(k, "")
+        except OSError:
+            return False
+        if value != f'{prefix} "{placeholder}"':
+            return False
+    return True
+
+
+def _notify_shell_of_change():
+    try:
+        import ctypes
+        SHCNE_ASSOCCHANGED, SHCNF_IDLIST = 0x08000000, 0
+        ctypes.windll.shell32.SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None)
+    except Exception:
+        pass
+
+
+def register_context_menu():
+    import winreg
+    prefix, icon = app_launch_command()
+    for base, placeholder in CONTEXT_MENU_KEYS:
+        verb_key = rf"Software\Classes\{base}\{CONTEXT_MENU_VERB}"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, verb_key) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, APP_NAME)
+            winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, icon)
+            if base.startswith("SystemFileAssociations"):
+                # Lets the verb show up for any number of selected files
+                # (the default hides it past 15). Each file still gets its
+                # own launch; the single-instance server gathers them.
+                winreg.SetValueEx(k, "MultiSelectModel", 0, winreg.REG_SZ, "Player")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, verb_key + r"\command") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'{prefix} "{placeholder}"')
+    _notify_shell_of_change()
+    log.info("Registered Explorer right-click menu: %s", prefix)
+
+
+def unregister_context_menu():
+    import winreg
+    for base, _ in CONTEXT_MENU_KEYS:
+        verb_key = rf"Software\Classes\{base}\{CONTEXT_MENU_VERB}"
+        for key in (verb_key + r"\command", verb_key):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            except FileNotFoundError:
+                pass
+    _notify_shell_of_change()
+    log.info("Removed Explorer right-click menu entries")
+
+
 class AskStringDialog(tkinter.simpledialog.Dialog):
     """Like simpledialog.askstring, but with a configurable entry width."""
 
@@ -367,13 +580,22 @@ class LensPickerDialog(tk.Toplevel):
 # --------------------------------------------------------------------------
 
 class CR3LensTagger(tk.Tk):
-    def __init__(self):
+    def __init__(self, instance_server: InstanceServer | None = None,
+                 initial_paths: list[str] | None = None):
         super().__init__()
+        self.instance_server = instance_server
+        self._pending_paths: list[str] = []
+        self._pending_flush_id = None
         # Ratio of the display's DPI to the 96 DPI baseline the layout was
         # designed at; used to scale hard-coded pixel sizes. Fonts scale on
         # their own because Tk sizes them in points.
         self._ui_scale = max(1.0, self.winfo_fpixels("1i") / 96)
         self.title(APP_NAME)
+        if sys.platform == "win32" and ICON_FILE.exists():
+            try:
+                self.iconbitmap(default=str(ICON_FILE))  # also applies to dialogs
+            except tk.TclError:
+                log.warning("Could not load window icon %s", ICON_FILE)
         self.geometry(f"{self._px(740)}x{self._px(700)}")
         self.minsize(self._px(660), self._px(620))
 
@@ -411,6 +633,46 @@ class CR3LensTagger(tk.Tk):
         else:
             log.warning("exiftool not found on PATH and no saved location in config.")
 
+        if initial_paths:
+            # Same short wait as forwarded paths, so a multi-file right-click
+            # (one launch per file) is added and auto-filled as one batch.
+            self._pending_paths.extend(initial_paths)
+            self._pending_flush_id = self.after(300, self._flush_pending_paths)
+        if self.instance_server:
+            self.after(150, self._poll_instance_inbox)
+
+    # ---- paths from other launches (Explorer right-click) ----------------
+
+    def _poll_instance_inbox(self):
+        got_message = False
+        while True:
+            try:
+                self._pending_paths.extend(self.instance_server.inbox.get_nowait())
+                got_message = True
+            except queue.Empty:
+                break
+        if got_message:
+            self._bring_to_front()
+            # Selecting many files in Explorer sends one message per file;
+            # wait for a short quiet spell so they're added as one batch.
+            if self._pending_flush_id:
+                self.after_cancel(self._pending_flush_id)
+            self._pending_flush_id = self.after(300, self._flush_pending_paths)
+        self.after(150, self._poll_instance_inbox)
+
+    def _flush_pending_paths(self):
+        self._pending_flush_id = None
+        paths, self._pending_paths = self._pending_paths, []
+        if paths:
+            self._add_paths(paths)
+
+    def _bring_to_front(self):
+        self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(200, lambda: self.attributes("-topmost", False))
+        self.focus_force()
+
     # ---- global error handling -----------------------------------------
 
     def _handle_callback_exception(self, exc_type, exc_value, exc_tb):
@@ -440,6 +702,14 @@ class CR3LensTagger(tk.Tk):
         self.exiftool_status_var = tk.StringVar()
         ttk.Label(status_frame, textvariable=self.exiftool_status_var).pack(side="left")
         ttk.Button(status_frame, text="Locate exiftool...", command=self._browse_exiftool).pack(side="right")
+        if sys.platform == "win32":
+            self.context_menu_var = tk.BooleanVar(value=is_context_menu_registered())
+            ttk.Checkbutton(
+                status_frame,
+                text="Show in Explorer right-click menu",
+                variable=self.context_menu_var,
+                command=self._toggle_context_menu,
+            ).pack(side="right", padx=self._px(10))
 
         # File selection
         file_frame = ttk.LabelFrame(self, text="1. Select CR3 / DNG files")
@@ -558,6 +828,17 @@ class CR3LensTagger(tk.Tk):
                 "exiftool NOT found — click 'Locate exiftool...' or install it from exiftool.org"
             )
 
+    def _toggle_context_menu(self):
+        if self.context_menu_var.get():
+            register_context_menu()
+            self._log(
+                f"Added '{APP_NAME}' to the Explorer right-click menu for folders and "
+                "CR3/DNG files. On Windows 11 it's under 'Show more options'."
+            )
+        else:
+            unregister_context_menu()
+            self._log(f"Removed '{APP_NAME}' from the Explorer right-click menu.")
+
     def _browse_exiftool(self):
         path = filedialog.askopenfilename(
             title="Locate exiftool.exe",
@@ -600,20 +881,41 @@ class CR3LensTagger(tk.Tk):
         folder = filedialog.askdirectory(
             title="Select folder containing CR3/DNG files", initialdir=self.last_dir
         )
-        if not folder:
-            return
-        self._remember_dir(folder)
-        found = []
-        for pattern in RAW_EXTENSIONS:
-            found.extend(sorted(Path(folder).glob(pattern)))
+        if folder:
+            self._add_paths([folder])
+
+    def _add_paths(self, paths: list[str]):
+        """Add folders (their CR3/DNG files, not subfolders) and individual files."""
         added = 0
-        for path in found:
-            if path not in self.selected_files:
-                self.selected_files.append(path)
-                added += 1
+        sources = []
+        for raw in paths:
+            path = Path(raw)
+            if path.is_dir():
+                found = []
+                for pattern in RAW_EXTENSIONS:
+                    found.extend(sorted(path.glob(pattern)))
+                sources.append(str(path))
+            elif path.is_file() and path.suffix.lower() in RAW_SUFFIXES:
+                found = [path]
+            else:
+                log.info("Skipping %s (not a folder or CR3/DNG file)", path)
+                self._log(f"Skipped {path} (not a folder or CR3/DNG file)")
+                continue
+            for f in found:
+                if f not in self.selected_files:
+                    self.selected_files.append(f)
+                    added += 1
+        if not paths:
+            return
+        first = Path(paths[0])
+        if first.is_dir():
+            self._remember_dir(str(first))
+        elif first.parent.is_dir():
+            self._remember_dir(str(first.parent))
         self._refresh_file_list()
-        log.info("Added %d file(s) from folder %s", added, folder)
-        self._log(f"Added {added} file(s) from {folder}")
+        where = f" from {', '.join(sources)}" if sources else ""
+        log.info("Added %d file(s)%s", added, where)
+        self._log(f"Added {added} file(s){where}")
         self._autofill_from_existing()
 
     def _clear_files(self):
@@ -1140,10 +1442,44 @@ class CR3LensTagger(tk.Tk):
         self._log("--- end verification ---")
 
 
-def main():
+def main(argv: list[str] | None = None):
+    args = sys.argv[1:] if argv is None else argv
+
+    if "--register" in args or "--unregister" in args:
+        try:
+            if "--unregister" in args:
+                unregister_context_menu()
+            else:
+                register_context_menu()
+        except Exception:
+            log.critical("Explorer menu change failed:\n%s", traceback.format_exc())
+            sys.exit(1)
+        return
+
+    paths = [clean_cli_path(a) for a in args if a.strip()]
+    log.info("Launched with paths: %s", paths)
+
+    # Become the one open window, or hand our paths to the one already open.
+    # When many files are right-clicked at once Explorer starts one copy per
+    # file, all racing to be first, so losers retry briefly while the winner
+    # gets its socket up.
+    server = InstanceServer.try_start()
+    if server is None:
+        for _ in range(25):
+            if send_to_running_instance(paths):
+                log.info("Handed paths to the running window; exiting")
+                return
+            server = InstanceServer.try_start()
+            if server is not None:
+                break
+            time.sleep(0.2)
+        else:
+            log.warning("Another instance holds the port but isn't answering; opening anyway")
+
     try:
         enable_windows_dpi_awareness()
-        app = CR3LensTagger()
+        set_windows_app_id()
+        app = CR3LensTagger(instance_server=server, initial_paths=paths)
         app.mainloop()
     except Exception as exc:
         log.critical("Fatal error during startup:\n%s", traceback.format_exc())
