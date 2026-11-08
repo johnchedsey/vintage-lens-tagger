@@ -43,6 +43,13 @@ electronically.
      python lens_tagger.py
      ```
 
+## Version
+
+The current version is shown in the window title and in the exe's
+Properties → Details tab. You can also get it with `--version`. The number
+lives in `__version__` in `lens_tagger.py`. See [CHANGELOG.md](CHANGELOG.md)
+for what changed in each version and how to make a release.
+
 ## Explorer right-click menu
 
 Right-click in Explorer and choose **Vintage Lens Tagger** to open the app with

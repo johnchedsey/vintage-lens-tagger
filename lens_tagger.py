@@ -13,6 +13,7 @@ Usage:
     python lens_tagger.py [FOLDER_OR_FILE ...]
     python lens_tagger.py --register     (add to Explorer right-click menu)
     python lens_tagger.py --unregister   (remove it again)
+    python lens_tagger.py --version
 
 Folders passed on the command line have their CR3/DNG files added; files are
 added directly. Only one window runs at a time: launching again (e.g. from
@@ -45,6 +46,9 @@ import tkinter.simpledialog
 from tkinter import ttk, filedialog, messagebox
 
 APP_NAME = "Vintage Lens Tagger"
+# Single source of truth for the version: the PyInstaller spec reads it from
+# here too. Bump it (and CHANGELOG.md) for each release, then tag vX.Y.Z.
+__version__ = "0.1.0"
 # Settings folder keeps its original name so existing presets/config carry over.
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / "CR3LensTagger"
 PRESETS_FILE = CONFIG_DIR / "presets.json"
@@ -106,7 +110,7 @@ def setup_logging() -> logging.Logger:
         console_handler.setLevel(logging.DEBUG)
         logger.addHandler(console_handler)
 
-    logger.info("=== %s starting (log file: %s) ===", APP_NAME, LOG_FILE)
+    logger.info("=== %s v%s starting (log file: %s) ===", APP_NAME, __version__, LOG_FILE)
     return logger
 
 
@@ -590,7 +594,7 @@ class CR3LensTagger(tk.Tk):
         # designed at; used to scale hard-coded pixel sizes. Fonts scale on
         # their own because Tk sizes them in points.
         self._ui_scale = max(1.0, self.winfo_fpixels("1i") / 96)
-        self.title(APP_NAME)
+        self.title(f"{APP_NAME} v{__version__}")
         if sys.platform == "win32" and ICON_FILE.exists():
             try:
                 self.iconbitmap(default=str(ICON_FILE))  # also applies to dialogs
@@ -1444,6 +1448,13 @@ class CR3LensTagger(tk.Tk):
 
 def main(argv: list[str] | None = None):
     args = sys.argv[1:] if argv is None else argv
+
+    if "--version" in args:
+        # Windowed exe has no console, so show it in a dialog as well.
+        print(f"{APP_NAME} {__version__}")
+        if sys.stdout is None:
+            messagebox.showinfo(APP_NAME, f"{APP_NAME} v{__version__}")
+        return
 
     if "--register" in args or "--unregister" in args:
         try:
