@@ -8,6 +8,12 @@ To release: update `__version__` in `lens_tagger.py`, add a section here,
 commit, then tag it (`git tag v0.2.0`). The window title and the exe's file
 properties pick up the new number when you rebuild.
 
+## [Unreleased]
+
+- Running from source is a "(dev)" copy that runs alongside the installed app
+  instead of handing its files to it, with its own taskbar entry. The
+  right-click menu checkbox is hidden in dev copies.
+
 ## [0.1.0] - 2026-11-08
 
 First versioned release.

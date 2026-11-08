@@ -66,12 +66,32 @@ signed app package.
 If the app is already open, the files are added to that window instead of
 opening a new one. Subfolders aren't included.
 
-`install.ps1` turns the menu on. You can also turn it on or off with the **Show
-in Explorer right-click menu** checkbox at the top of the app. It points the
-menu at whichever copy of the app you tick it in, so tick it in the installed
-app, not in a copy run from source. The entries are per-user registry keys
-under `HKEY_CURRENT_USER\Software\Classes`. They can also be set with
+`install.ps1` turns the menu on. You can also turn it on or off in the
+installed app with the **Show in Explorer right-click menu** checkbox at the
+top. The entries are per-user registry keys under
+`HKEY_CURRENT_USER\Software\Classes`. They can also be set with
 `"Vintage Lens Tagger.exe" --register` / `--unregister`.
+
+## Testing changes (dev copy)
+
+Running from source (`python lens_tagger.py` or `Lens Tagger.pyw`) gives you a
+**dev copy**, titled "Vintage Lens Tagger v0.1.0 (dev)". It runs your current
+code, so you don't need to rebuild to try a change. It also runs alongside the
+installed app instead of handing its files to it, so the installed app can
+stay open.
+
+- Dev copies only hand files to other dev copies, never to the installed app,
+  and the installed app never hands files to a dev copy.
+- Both copies share the same presets, settings, and log file. Startup lines
+  in the log are marked "(dev)" for the dev copy.
+- The right-click menu always opens the installed app. The dev copy hides the
+  menu checkbox so you can't repoint the menu at your source code by
+  accident. To try the menu with the dev copy anyway, run
+  `python lens_tagger.py --register`, then run `.\install.ps1` again to put it
+  back.
+
+When a change is ready, run `.\build.ps1` then `.\install.ps1` to update the
+installed app.
 
 ## Using it
 

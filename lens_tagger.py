@@ -49,6 +49,13 @@ APP_NAME = "Vintage Lens Tagger"
 # Single source of truth for the version: the PyInstaller spec reads it from
 # here too. Bump it (and CHANGELOG.md) for each release, then tag vX.Y.Z.
 __version__ = "0.1.0"
+
+# Running from source (not the built exe) is a dev copy: it's labelled
+# "(dev)" and runs alongside the installed app instead of handing off to it,
+# so changes can be tested without closing the installed app.
+IS_DEV = not getattr(sys, "frozen", False)
+VERSION_LABEL = f"v{__version__}" + (" (dev)" if IS_DEV else "")
+
 # Settings folder keeps its original name so existing presets/config carry over.
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / "CR3LensTagger"
 PRESETS_FILE = CONFIG_DIR / "presets.json"
@@ -65,9 +72,10 @@ RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 ICON_FILE = RESOURCE_DIR / "assets" / "app.ico"
 
 # Local socket used to keep a single window open: later launches send their
-# paths here instead of opening another window.
+# paths here instead of opening another window. Dev copies use their own
+# port, so they only hand off to other dev copies, never the installed app.
 IPC_HOST = "127.0.0.1"
-IPC_PORT = 47813
+IPC_PORT = 47814 if IS_DEV else 47813
 IPC_MAGIC = b"VintageLensTagger/1\n"
 
 # Shown in a field when the selected files have different existing values
@@ -110,7 +118,7 @@ def setup_logging() -> logging.Logger:
         console_handler.setLevel(logging.DEBUG)
         logger.addHandler(console_handler)
 
-    logger.info("=== %s v%s starting (log file: %s) ===", APP_NAME, __version__, LOG_FILE)
+    logger.info("=== %s %s starting (log file: %s) ===", APP_NAME, VERSION_LABEL, LOG_FILE)
     return logger
 
 
@@ -260,7 +268,9 @@ def set_windows_app_id():
         return
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VintageLensTagger")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "VintageLensTagger.Dev" if IS_DEV else "VintageLensTagger"
+        )
     except Exception:
         log.warning("Could not set AppUserModelID:\n%s", traceback.format_exc())
 
@@ -594,7 +604,7 @@ class CR3LensTagger(tk.Tk):
         # designed at; used to scale hard-coded pixel sizes. Fonts scale on
         # their own because Tk sizes them in points.
         self._ui_scale = max(1.0, self.winfo_fpixels("1i") / 96)
-        self.title(f"{APP_NAME} v{__version__}")
+        self.title(f"{APP_NAME} {VERSION_LABEL}")
         if sys.platform == "win32" and ICON_FILE.exists():
             try:
                 self.iconbitmap(default=str(ICON_FILE))  # also applies to dialogs
@@ -706,7 +716,10 @@ class CR3LensTagger(tk.Tk):
         self.exiftool_status_var = tk.StringVar()
         ttk.Label(status_frame, textvariable=self.exiftool_status_var).pack(side="left")
         ttk.Button(status_frame, text="Locate exiftool...", command=self._browse_exiftool).pack(side="right")
-        if sys.platform == "win32":
+        # Hidden in dev copies: ticking it there would point the Explorer
+        # menu at the source code instead of the installed app. (Use
+        # `python lens_tagger.py --register` to do that deliberately.)
+        if sys.platform == "win32" and not IS_DEV:
             self.context_menu_var = tk.BooleanVar(value=is_context_menu_registered())
             ttk.Checkbutton(
                 status_frame,
@@ -1451,9 +1464,9 @@ def main(argv: list[str] | None = None):
 
     if "--version" in args:
         # Windowed exe has no console, so show it in a dialog as well.
-        print(f"{APP_NAME} {__version__}")
+        print(f"{APP_NAME} {VERSION_LABEL}")
         if sys.stdout is None:
-            messagebox.showinfo(APP_NAME, f"{APP_NAME} v{__version__}")
+            messagebox.showinfo(APP_NAME, f"{APP_NAME} {VERSION_LABEL}")
         return
 
     if "--register" in args or "--unregister" in args:
