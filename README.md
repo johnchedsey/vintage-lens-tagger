@@ -1,4 +1,4 @@
-# CR3 Lens Tagger
+# Vintage Lens Tagger
 
 A small Windows GUI for batch-writing **Focal Length**, **Lens Maker**, and **Lens Model**
 into Canon CR3 files shot with manual/vintage lenses that don't report this data
@@ -15,11 +15,26 @@ electronically.
    - Alternatively, skip the PATH step entirely — the app has a
      **"Locate exiftool..."** button to point directly at the `.exe`.
 
-2. **Install Python 3.10+** if you don't already have it (python.org), making
-   sure "Add python.exe to PATH" is checked during install. Tkinter ships
-   with the standard Windows installer, so no extra packages are needed.
+2. **Install the app** — either build and install the executable (below), or
+   run it from source.
 
-3. **Run the app**
+   **Executable (recommended).** Needs Python 3.10+ only to build. In
+   PowerShell, from this folder:
+   ```
+   .\build.ps1      # builds dist\Vintage Lens Tagger\ with PyInstaller
+   .\install.ps1    # installs it (see below)
+   ```
+   `install.ps1` copies the build to
+   `%LOCALAPPDATA%\Programs\Vintage Lens Tagger\`, adds a Start Menu shortcut,
+   and adds the Explorer right-click menu. No admin rights needed. After
+   making changes, run both scripts again to update the installed copy.
+   `.\uninstall.ps1` removes everything except your presets and settings.
+   If PowerShell blocks the scripts, run
+   `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+
+   **From source.** Install Python 3.10+ (python.org) with "Add python.exe
+   to PATH" checked. Tkinter ships with the standard Windows installer, so
+   no extra packages are needed. Then:
    - Double-click **`Lens Tagger.pyw`** — it opens the app without a console
      window. Right-click it → *Send to → Desktop (create shortcut)* for a
      desktop icon, or right-click the shortcut → *Pin to Start*.
@@ -27,6 +42,29 @@ electronically.
      ```
      python lens_tagger.py
      ```
+
+## Explorer right-click menu
+
+Right-click in Explorer and choose **Vintage Lens Tagger** to open the app with
+those files already loaded:
+
+- **Empty space inside a folder** — loads that folder's CR3/DNG files.
+- **A folder's icon** — loads the CR3/DNG files in that folder.
+- **Selected CR3/DNG files** — loads just those files.
+
+On Windows 11 the entry is under **Show more options** (or press Shift+F10).
+Windows 11 only puts apps in the short top-level menu if they ship as a
+signed app package.
+
+If the app is already open, the files are added to that window instead of
+opening a new one. Subfolders aren't included.
+
+`install.ps1` turns the menu on. You can also turn it on or off with the **Show
+in Explorer right-click menu** checkbox at the top of the app. It points the
+menu at whichever copy of the app you tick it in, so tick it in the installed
+app, not in a copy run from source. The entries are per-user registry keys
+under `HKEY_CURRENT_USER\Software\Classes`. They can also be set with
+`"Vintage Lens Tagger.exe" --register` / `--unregister`.
 
 ## Using it
 

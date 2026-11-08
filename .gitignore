@@ -22,3 +22,7 @@ logs/
 
 # Personal lens list CSV
 Current Lenses.csv
+
+# PyInstaller output (vintage_lens_tagger.spec itself is tracked)
+build/
+dist/
