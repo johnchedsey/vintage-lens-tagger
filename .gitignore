@@ -26,3 +26,13 @@ Current Lenses.csv
 # PyInstaller output (vintage_lens_tagger.spec itself is tracked)
 build/
 dist/
+
+# exiftool backups (e.g. IMG_0001.CR3_original) and RAW photos used for testing
+*_original
+*.cr3
+*.CR3
+*.dng
+*.DNG
+
+# Claude Code per-user settings
+.claude/settings.local.json
