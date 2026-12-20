@@ -10,6 +10,41 @@ properties pick up the new number when you rebuild.
 
 ## [Unreleased]
 
+- Backups (`_original` files) are on by default, as the README says, and the
+  choice is remembered.
+- After a lens is applied, selecting other files shows their own tags
+  instead of carrying the last lens over (and writing it to them on the
+  next Apply). Preset and CSV values otherwise stay put like typed ones,
+  and the preset name stays shown while its values are in the fields.
+- Every Apply reads the files back and compares each with what was written.
+  "Written successfully" only appears if all of them match; otherwise the
+  files that don't are listed. The check also runs when exiftool reports an
+  error, so a partly failed batch shows which files were written.
+- Lens names and file names with accents or other non-ASCII characters are
+  read and written correctly (they were garbled through the Windows code
+  page).
+- Batches of any size work: files are passed to exiftool through stdin
+  instead of the command line, which Windows limits to ~400 files.
+- exiftool runs in the background, so the window no longer freezes, and a
+  hung exiftool is stopped after a timeout. `exiftool(-k).exe` isn't used.
+- A saved exiftool location that no longer exists falls back to the one on
+  PATH.
+- Presets and settings are saved atomically and re-read before each change,
+  so the dev and installed copies no longer overwrite each other's presets.
+  A damaged file is set aside (`presets.json.bad-<date>`) instead of being
+  replaced, and no longer stops the app starting.
+- Files sent from Explorer could stop appearing after a settings-save error.
+- Apertures: `1:2.8` (engraved style), `f/.95` and `2,8` are read correctly.
+- The lens picker's "Saved preset" column matches on focal length too.
+- `<keep>`/`<blank>` can't be saved into a preset. Focal Length rejects
+  `0`, negative numbers, `nan` and `inf`.
+- `<blank>` is offered even when all selected files agree, and the log no
+  longer blames "differing values" for a field left empty.
+- A blank line above the CSV header no longer imports the header as a lens.
+- The log file is rotated (at most ~4 MB) and no longer lists every file
+  path on each exiftool call.
+- Tests (`python -m pytest`); the non-GUI logic moved to `lens_core.py`.
+
 - Right-clicking empty space in a folder no longer loads every file in it.
   It opens the app with Add Files / Add Folder starting in that folder.
 

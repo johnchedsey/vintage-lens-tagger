@@ -8,7 +8,9 @@ electronically.
 
 1. **Install exiftool**
    - Go to https://exiftool.org and download the Windows Executable.
-   - It downloads as `exiftool(-k).exe`. Rename it to `exiftool.exe`.
+   - It downloads as `exiftool(-k).exe`. Rename it to `exiftool.exe`: the
+     `(-k)` version waits for a key press before exiting, so the app won't
+     use it.
    - Move `exiftool.exe` somewhere permanent, e.g. `C:\Tools\exiftool\`, and
      add that folder to your PATH (Settings → search "environment variables"
      → Edit the `Path` variable → New → paste the folder path).
@@ -95,6 +97,19 @@ stay open.
 When a change is ready, run `.\build.ps1` then `.\install.ps1` to update the
 installed app.
 
+### Tests
+
+The logic that doesn't need a window (CSV parsing, apertures, settings files,
+building and checking exiftool writes) lives in `lens_core.py`. To run the
+tests:
+```
+python -m pip install pytest
+python -m pytest
+```
+`tests/test_exiftool.py` writes to small generated PNG files with the real
+exiftool and is skipped if exiftool isn't on PATH. `tests/test_gui.py` opens
+the real window with exiftool replaced by a fake.
+
 ## Using it
 
 1. **Add Files... / Add Folder...** — select the CR3s from one shoot (Add
@@ -105,7 +120,9 @@ installed app.
      Lens Maker, Lens Model, Focal Length, Aperture; extra columns are shown
      as notes). **Pick lens from CSV...** opens a searchable list; choosing
      a row fills Focal Length, Lens Maker, and a Lens Model built from maker,
-     model, and aperture (e.g. `Fuji Fujinon f1.8`). All fields stay
+     model, and aperture (e.g. `Fuji Fujinon f1.8`). Apertures are tidied
+     to `f<number>`: `f/2.8`, `1:2.8` (as engraved on the lens), `2,8` and
+     `f.2.8` all become `f2.8`, and `f/.95` becomes `f0.95`. All fields stay
      editable. The CSV location is remembered between sessions.
    - **Edit CSV** opens the lens list in your Windows default app for `.csv`
      files, or in a program you choose (e.g. Excel or Notepad++; the choice
@@ -116,11 +133,31 @@ installed app.
    `%APPDATA%\CR3LensTagger\presets.json`).
 4. **Apply to all selected files** runs exiftool once against the whole
    batch and writes the standard EXIF tags `FocalLength`, `LensMake`, and
-   `LensModel`.
+   `LensModel` (lens maker and model are mirrored into XMP too). It then
+   reads every file back and compares it with what was written: the
+   success message only appears if every file checks out, otherwise you
+   get the list of files that didn't, and the Log shows what each contains.
 5. By default exiftool keeps a `filename.CR3_original` backup of every file
    it touches. Uncheck **"Keep original backup files"** if you don't want
    those (they're a safety net — recommended to leave this on until you
-   trust the workflow).
+   trust the workflow). The setting is remembered.
+
+### What the fields show
+
+- When you add or select files, the fields show the tags those files already
+  have. If the files disagree, the field shows `<keep>`: applying leaves
+  that tag as it is in each file. The dropdown lists the existing values.
+- Choose `<blank>` from a field's dropdown to remove that tag from the
+  selected files. An empty field leaves the tag unchanged.
+- Values you type, or fill from a preset or the CSV, stay put when you
+  change the selection, so you can pick a lens first and the files second.
+  The preset dropdown keeps showing the preset's name for as long as the
+  fields hold its values.
+- After a successful apply, the fields follow the selection again: select
+  the next set of files and their own tags show, so a lens can't carry over
+  to files you didn't mean it for.
+- Presets can't hold `<keep>` or `<blank>`; enter a value or leave the field
+  empty.
 
 ## Notes
 
