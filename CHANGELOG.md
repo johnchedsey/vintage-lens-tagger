@@ -10,6 +10,8 @@ properties pick up the new number when you rebuild.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 - Backups (`_original` files) are on by default, as the README says, and the
   choice is remembered.
 - After a lens is applied, selecting other files shows their own tags
