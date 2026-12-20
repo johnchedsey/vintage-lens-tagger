@@ -79,7 +79,7 @@ top. The entries are per-user registry keys under
 ## Testing changes (dev copy)
 
 Running from source (`python lens_tagger.py` or `Lens Tagger.pyw`) gives you a
-**dev copy**, titled "Vintage Lens Tagger v0.1.0 (dev)". It runs your current
+**dev copy**, titled "Vintage Lens Tagger v0.2.0 (dev)". It runs your current
 code, so you don't need to rebuild to try a change. It also runs alongside the
 installed app instead of handing its files to it, so the installed app can
 stay open.
