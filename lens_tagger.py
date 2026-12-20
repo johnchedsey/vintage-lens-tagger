@@ -28,11 +28,10 @@ and echoed to the terminal the app was launched from.
 import csv
 import json
 import logging
+import logging.handlers
 import os
-import re
 import subprocess
 import sys
-import shutil
 import socket
 import queue
 import threading
@@ -44,6 +43,30 @@ import tkinter as tk
 import tkinter.font
 import tkinter.simpledialog
 from tkinter import ttk, filedialog, messagebox
+
+from lens_core import (
+    BLANK_PLACEHOLDER,
+    FIELD_LABELS,
+    FIELDS,
+    KEEP_PLACEHOLDER,
+    build_write_args,
+    check_written,
+    find_exiftool,
+    is_pausing_exiftool,
+    load_lens_csv,
+    parse_exiftool_json,
+    placeholder_fields,
+    preset_match_key,
+    read_existing_tags,
+    read_json,
+    read_timeout,
+    resolve_field,
+    run_exiftool,
+    update_json,
+    validate_focal_length,
+    verify_read_args,
+    write_timeout,
+)
 
 APP_NAME = "Vintage Lens Tagger"
 # Single source of truth for the version: the PyInstaller spec reads it from
@@ -78,16 +101,6 @@ IPC_HOST = "127.0.0.1"
 IPC_PORT = 47814 if IS_DEV else 47813
 IPC_MAGIC = b"VintageLensTagger/1\n"
 
-# Shown in a field when the selected files have different existing values
-# for that tag. Applying with this value left in place skips writing that
-# tag entirely, so each file keeps whatever it already had.
-KEEP_PLACEHOLDER = "<keep>"
-
-# Offered in the dropdown alongside <keep> when some of the selected files
-# have a value for a tag and others have none at all. Unlike <keep>, actively
-# selecting this clears the tag (writes it blank) on every selected file.
-BLANK_PLACEHOLDER = "<blank>"
-
 # Not hardcoded to any specific user — resolves to whoever is running the
 # script. Used as the starting folder for file/folder pickers.
 DEFAULT_PICTURES_DIR = str(Path.home() / "Pictures")
@@ -97,14 +110,24 @@ DEFAULT_PICTURES_DIR = str(Path.home() / "Pictures")
 # Logging setup — file + terminal, so errors are never silently lost
 # --------------------------------------------------------------------------
 
+log = logging.getLogger("cr3_lens_tagger")
+
+
 def setup_logging() -> logging.Logger:
+    """Called from main(), not on import, so importing this module (e.g. in
+    tests) doesn't create folders or log files."""
+    logger = log
+    if logger.handlers:
+        return logger
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    logger = logging.getLogger("cr3_lens_tagger")
     logger.setLevel(logging.DEBUG)
 
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
-    file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    # Keeps at most ~4 MB: the current file plus 3 older ones.
+    file_handler = logging.handlers.RotatingFileHandler(
+        LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+    )
     file_handler.setFormatter(fmt)
     file_handler.setLevel(logging.DEBUG)
 
@@ -122,118 +145,34 @@ def setup_logging() -> logging.Logger:
     return logger
 
 
-log = setup_logging()
-
-
 # --------------------------------------------------------------------------
 # Config / preset storage
 # --------------------------------------------------------------------------
+# The dev and installed copies can run at the same time and share these
+# files, so every change re-reads the file and changes only its own keys
+# (update_json) rather than saving a whole snapshot over the other's edits.
 
-def load_json(path: Path) -> dict:
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
-            log.warning("Could not read %s: %s", path, exc)
-            return {}
-    return {}
+def load_presets() -> tuple[dict, Path | None]:
+    return read_json(PRESETS_FILE)
 
 
-def save_json(path: Path, data: dict) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+def update_presets(change) -> dict:
+    return update_json(PRESETS_FILE, change)
 
 
-def load_presets() -> dict:
-    return load_json(PRESETS_FILE)
+def load_config() -> tuple[dict, Path | None]:
+    return read_json(CONFIG_FILE)
 
 
-def save_presets(presets: dict) -> None:
-    save_json(PRESETS_FILE, presets)
-
-
-def load_config() -> dict:
-    return load_json(CONFIG_FILE)
-
-
-def save_config(config: dict) -> None:
-    save_json(CONFIG_FILE, config)
-
-
-# --------------------------------------------------------------------------
-# exiftool helpers
-# --------------------------------------------------------------------------
-
-def find_exiftool() -> str | None:
-    """Try to find exiftool on PATH under common Windows names."""
-    for name in ("exiftool", "exiftool.exe", "exiftool(-k).exe"):
-        path = shutil.which(name)
-        if path:
-            return path
-    return None
-
-
-def run_exiftool(exiftool_path: str, args: list[str]) -> subprocess.CompletedProcess:
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    log.debug("Running exiftool: %s %s", exiftool_path, args)
-    return subprocess.run(
-        [exiftool_path, *args],
-        capture_output=True,
-        text=True,
-        creationflags=creationflags,
-    )
-
-
-def _extract_leading_number(value: str) -> str:
-    """'28.0 mm' -> '28.0'. Falls back to the original string if no number found."""
-    match = re.match(r"\s*([\d.]+)", value)
-    return match.group(1) if match else value
-
-
-# --------------------------------------------------------------------------
-# Lens list (CSV) helpers
-# --------------------------------------------------------------------------
-
-def normalize_aperture(value: str) -> str:
-    """Tidy hand-typed apertures: 'f.2.8' -> 'f2.8', 'f3.5.' -> 'f3.5',
-    'F4.5-7.1' -> 'f4.5-7.1'. Returns the original text if no number is found."""
-    match = re.search(r"\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?", value)
-    if not match:
-        return value.strip()
-    return "f" + re.sub(r"\s+", "", match.group(0))
-
-
-def load_lens_csv(path: Path) -> list[dict]:
-    """Read a lens list CSV with columns: Maker, Model, Focal Length, Aperture,
-    followed by any number of extra columns (shown as notes). A header row
-    is skipped automatically if its focal length column has no digits."""
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        text = path.read_text(encoding="cp1252")
-
-    lenses = []
-    for i, row in enumerate(csv.reader(text.splitlines())):
-        cells = [c.strip() for c in row] + [""] * 4
-        maker, model, focal, aperture = cells[:4]
-        if not maker and not model:
-            continue
-        if i == 0 and not re.search(r"\d", focal):
-            continue  # header row
-        aperture = normalize_aperture(aperture) if aperture else ""
-        lenses.append({
-            "maker": maker,
-            "model": model,
-            "focal": focal,
-            "aperture": aperture,
-            "notes": " · ".join(c for c in cells[4:] if c),
-            # Lens Model tag: maker + model + aperture, e.g. "Fuji Fujinon f1.8"
-            "lens_model": " ".join(p for p in (maker, model, aperture) if p),
-            # Wide end for zooms ("35-105mm" -> "35"); the tag must be a number
-            "focal_length": _extract_leading_number(focal) if re.search(r"\d", focal) else "",
-            "is_zoom": bool(re.search(r"\d\s*-\s*\d", focal)),
-        })
-    return lenses
+def update_config(changes: dict) -> dict:
+    """Set config keys (a value of None removes the key)."""
+    def apply(data):
+        for key, value in changes.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+    return update_json(CONFIG_FILE, apply)
 
 
 # --------------------------------------------------------------------------
@@ -507,13 +446,18 @@ class LensPickerDialog(tk.Toplevel):
         self.lenses = lenses
 
         # Which CSV rows are already saved as presets (matched on the
-        # values they'd write), so it's obvious which still need one.
+        # values they'd write, focal length included, since one CSV can list
+        # e.g. a 28mm and a 35mm f3.5 that differ only in focal length), so
+        # it's obvious which still need one.
         preset_by_values = {
-            (p.get("lens_maker", ""), p.get("lens_model", "")): name
+            preset_match_key(p.get("focal_length", ""), p.get("lens_maker", ""), p.get("lens_model", "")): name
             for name, p in presets.items()
         }
         self.preset_names = [
-            preset_by_values.get((lens["maker"], lens["lens_model"]), "") for lens in lenses
+            preset_by_values.get(
+                preset_match_key(lens["focal_length"], lens["maker"], lens["lens_model"]), ""
+            )
+            for lens in lenses
         ]
 
         # Default Treeview rows are sized for 96 DPI and clip text on
@@ -626,10 +570,23 @@ class CR3LensTagger(tk.Tk):
         # (button click, etc.) lands here instead of vanishing.
         self.report_callback_exception = self._handle_callback_exception
 
-        self.config_data = load_config()
-        self.exiftool_path = self.config_data.get("exiftool_path") or find_exiftool()
-        self.presets = load_presets()
+        # Messages for the Log panel, shown once it has been built.
+        startup_notes: list[str] = []
+
+        self.config_data, _ = self._read_settings(load_config, "Settings", startup_notes)
+        self.presets, _ = self._read_settings(load_presets, "Presets", startup_notes)
+        self.exiftool_path = self._resolve_exiftool(startup_notes)
         self.selected_files: list[Path] = []
+
+        # exiftool runs on worker threads so the window stays responsive;
+        # they report back through this queue (Tk may only be touched from
+        # the main thread).
+        self._task_results: "queue.Queue" = queue.Queue()
+        # Bumped whenever the selection changes, so a slow read for an
+        # older selection is ignored when it finishes.
+        self._autofill_seq = 0
+        self._autofill_after_id = None
+        self._applying = False
         self.lens_csv_path: Path | None = None
         self.csv_lenses: list[dict] = []
         # Modification time of the CSV when it was last loaded, so edits
@@ -644,12 +601,15 @@ class CR3LensTagger(tk.Tk):
         self._build_ui()
         self._refresh_preset_list()
         self._update_exiftool_status()
+        for note in startup_notes:
+            self._log(note)
 
         saved_csv = self.config_data.get("lens_csv_path")
         if saved_csv and Path(saved_csv).is_file():
             self._load_lens_csv(Path(saved_csv), quiet=True)
 
         self.bind("<FocusIn>", self._on_app_focus)
+        self.after(50, self._poll_task_results)
 
         if self.exiftool_path:
             log.info("Using exiftool at: %s", self.exiftool_path)
@@ -666,27 +626,103 @@ class CR3LensTagger(tk.Tk):
         if self.instance_server:
             self.after(150, self._poll_instance_inbox)
 
+    # ---- settings -------------------------------------------------------
+
+    @staticmethod
+    def _read_settings(loader, label: str, notes: list[str]) -> tuple[dict, Path | None]:
+        try:
+            data, moved_to = loader()
+        except OSError as exc:
+            log.error("%s could not be read: %s", label, exc)
+            notes.append(f"WARNING: {label} could not be read ({exc}).")
+            return {}, None
+        if moved_to:
+            notes.append(
+                f"WARNING: {label} file was damaged and has been set aside as "
+                f"{moved_to.name} (in {moved_to.parent}). Starting with empty {label.lower()}."
+            )
+        return data, moved_to
+
+    def _save_config(self, changes: dict) -> bool:
+        """Save config keys; logs instead of raising if the file can't be written."""
+        try:
+            self.config_data = update_config(changes)
+            return True
+        except OSError as exc:
+            log.error("Could not save settings: %s", exc)
+            self._log(f"WARNING: could not save settings ({exc}).")
+            return False
+
+    def _resolve_exiftool(self, notes: list[str]) -> str | None:
+        """The saved exiftool location if it still exists, otherwise PATH."""
+        saved = self.config_data.get("exiftool_path")
+        if saved and not Path(saved).is_file():
+            # e.g. exiftool was upgraded into a differently named folder
+            log.warning("Saved exiftool location no longer exists: %s", saved)
+            found = find_exiftool()
+            notes.append(
+                f"exiftool is no longer at {saved}."
+                + (f" Using {found} instead." if found else " Click 'Locate exiftool...'.")
+            )
+            try:
+                self.config_data = update_config({"exiftool_path": None})
+            except OSError as exc:
+                log.error("Could not save settings: %s", exc)
+            return found
+        return saved or find_exiftool()
+
+    # ---- background tasks -----------------------------------------------
+
+    def _run_in_background(self, work, on_done):
+        """Run work() on a worker thread, then on_done(result, error) on the
+        main thread; exactly one of result/error is set."""
+        def runner():
+            try:
+                outcome = (work(), None)
+            except Exception as exc:  # reported to on_done, not lost
+                outcome = (None, exc)
+            self._task_results.put((on_done, *outcome))
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _poll_task_results(self):
+        try:
+            while True:
+                try:
+                    on_done, result, error = self._task_results.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    on_done(result, error)
+                except Exception:
+                    self.report_callback_exception(*sys.exc_info())
+        finally:
+            self.after(50, self._poll_task_results)
+
     # ---- paths from other launches (Explorer right-click) ----------------
 
     def _poll_instance_inbox(self):
-        got_message = False
-        while True:
-            try:
-                msg = self.instance_server.inbox.get_nowait()
-            except queue.Empty:
-                break
-            got_message = True
-            if msg["start_in"]:
-                self._set_start_folder(msg["start_in"])
-            self._pending_paths.extend(msg["paths"])
-        if got_message:
-            self._bring_to_front()
-            # Selecting many files in Explorer sends one message per file;
-            # wait for a short quiet spell so they're added as one batch.
-            if self._pending_flush_id:
-                self.after_cancel(self._pending_flush_id)
-            self._pending_flush_id = self.after(300, self._flush_pending_paths)
-        self.after(150, self._poll_instance_inbox)
+        try:
+            got_message = False
+            while True:
+                try:
+                    msg = self.instance_server.inbox.get_nowait()
+                except queue.Empty:
+                    break
+                got_message = True
+                if msg["start_in"]:
+                    self._set_start_folder(msg["start_in"])
+                self._pending_paths.extend(msg["paths"])
+            if got_message:
+                self._bring_to_front()
+                # Selecting many files in Explorer sends one message per file;
+                # wait for a short quiet spell so they're added as one batch.
+                if self._pending_flush_id:
+                    self.after_cancel(self._pending_flush_id)
+                self._pending_flush_id = self.after(300, self._flush_pending_paths)
+        finally:
+            # Always poll again: if this stopped, later launches would still
+            # get "OK" from the server but their files would never appear.
+            self.after(150, self._poll_instance_inbox)
 
     def _set_start_folder(self, folder: str):
         """Point Add Files / Add Folder at `folder` without loading anything."""
@@ -788,7 +824,9 @@ class CR3LensTagger(tk.Tk):
         ttk.Label(preset_row, text="Saved lens:").pack(side="left")
         self.preset_var = tk.StringVar()
         self.preset_combo = ttk.Combobox(
-            preset_row, textvariable=self.preset_var, state="readonly", width=35
+            preset_row, textvariable=self.preset_var, state="readonly", width=35,
+            # Pick up presets saved meanwhile by the other (dev/installed) copy
+            postcommand=self._reload_presets,
         )
         self.preset_combo.pack(side="left", padx=self._px(6))
         self.preset_combo.bind("<<ComboboxSelected>>", self._on_preset_selected)
@@ -834,16 +872,20 @@ class CR3LensTagger(tk.Tk):
         self.lens_model_combo = ttk.Combobox(grid, textvariable=self.lens_model_var, width=38)
         self.lens_model_combo.grid(row=2, column=1, sticky="w", padx=self._px(6))
 
-        # Tracks what we last set programmatically per field, so a later
-        # autofill only overwrites a field if the user hasn't typed
-        # something of their own into it since.
+        # Which field values "follow the selection". A field whose text is
+        # blank or equals the value recorded here is replaced by the next
+        # autofill. Anything else (typed, or filled from a preset or the
+        # CSV) is the user's choice and stays put until it has been applied;
+        # after a successful apply the fields follow the selection again.
         self._autofilled_values = {"focal_length": None, "lens_maker": None, "lens_model": None}
 
-        self.keep_backup_var = tk.BooleanVar(value=False)
+        # On by default (a safety net); the choice is remembered.
+        self.keep_backup_var = tk.BooleanVar(value=bool(self.config_data.get("keep_backup", True)))
         ttk.Checkbutton(
             fields_frame,
             text="Keep original backup files (adds _original copies)",
             variable=self.keep_backup_var,
+            command=lambda: self._save_config({"keep_backup": self.keep_backup_var.get()}),
         ).pack(anchor="w", padx=self._px(8), pady=self._px((0, 8)))
 
         # Apply button
@@ -885,9 +927,17 @@ class CR3LensTagger(tk.Tk):
             filetypes=[("exiftool executable", "*.exe"), ("All files", "*.*")],
         )
         if path:
+            if is_pausing_exiftool(path):
+                messagebox.showwarning(
+                    APP_NAME,
+                    f"{Path(path).name} waits for a key press before it exits, so the "
+                    "tagger can't use it.\n\nRename it to exiftool.exe (keep it in the "
+                    "same folder as its exiftool_files folder, if it has one), then "
+                    "locate it again.",
+                )
+                return
             self.exiftool_path = path
-            self.config_data["exiftool_path"] = path
-            save_config(self.config_data)
+            self._save_config({"exiftool_path": path})
             log.info("exiftool path set and saved: %s", path)
             self._log(f"exiftool location saved: {path}")
             self._update_exiftool_status()
@@ -896,8 +946,7 @@ class CR3LensTagger(tk.Tk):
 
     def _remember_dir(self, folder: str):
         self.last_dir = folder
-        self.config_data["last_dir"] = folder
-        save_config(self.config_data)
+        self._save_config({"last_dir": folder})
 
     def _add_files(self):
         paths = filedialog.askopenfilenames(
@@ -961,6 +1010,11 @@ class CR3LensTagger(tk.Tk):
     def _clear_files(self):
         self.selected_files.clear()
         self._refresh_file_list()
+        # Drop any read still in progress, so it can't refill the fields.
+        if self._autofill_after_id:
+            self.after_cancel(self._autofill_after_id)
+            self._autofill_after_id = None
+        self._autofill_seq += 1
 
         # Clearing the list means starting over with a new batch, so the
         # tagging fields and preset from the last batch no longer apply.
@@ -983,7 +1037,11 @@ class CR3LensTagger(tk.Tk):
 
     def _on_file_selection_change(self, _event=None):
         self._update_selection_status()
-        self._autofill_from_existing()
+        # Wait for a short pause, so shift-clicking or holding an arrow key
+        # reads the files once rather than on every intermediate selection.
+        if self._autofill_after_id:
+            self.after_cancel(self._autofill_after_id)
+        self._autofill_after_id = self.after(250, self._autofill_from_existing)
 
     def _update_selection_status(self):
         total = len(self.selected_files)
@@ -999,55 +1057,34 @@ class CR3LensTagger(tk.Tk):
             return list(self.selected_files)
         return [self.selected_files[i] for i in indices]
 
-    @staticmethod
-    def _extract_tags_from_record(rec: dict) -> dict:
-        """Pull FocalLength/LensMake/LensModel out of one exiftool -j -G1
-        record, preferring EXIF over XMP, and normalize focal length to a
-        plain number."""
-        focal = maker = model = None
-        for key, value in rec.items():
-            if key in ("SourceFile", "ExifTool") or not value:
-                continue
-            if "FocalLength" in key and focal is None:
-                focal = value
-            elif "LensMake" in key and maker is None:
-                maker = value
-            elif "LensModel" in key and model is None:
-                model = value
+    def _field_widgets(self):
+        """(key, label, StringVar, Combobox) for each metadata field."""
+        return (
+            ("focal_length", FIELD_LABELS["focal_length"], self.focal_length_var, self.focal_length_combo),
+            ("lens_maker", FIELD_LABELS["lens_maker"], self.lens_maker_var, self.lens_maker_combo),
+            ("lens_model", FIELD_LABELS["lens_model"], self.lens_model_var, self.lens_model_combo),
+        )
 
-        found = {}
-        if focal:
-            found["focal_length"] = _extract_leading_number(str(focal))
-        if maker:
-            found["lens_maker"] = str(maker)
-        if model:
-            found["lens_model"] = str(model)
-        return found
+    def _field_values(self) -> dict[str, str]:
+        return {key: var.get() for key, _label, var, _combo in self._field_widgets()}
 
-    def _read_existing_tags_batch(self, file_paths: list[Path]) -> list[dict]:
-        """Read existing Focal Length / Lens Make / Lens Model (EXIF and
-        XMP) from every given file in a single exiftool call."""
-        if not self.exiftool_path or not file_paths:
-            return []
-        args = [
-            "-j", "-G1",
-            "-EXIF:FocalLength", "-EXIF:LensMake", "-EXIF:LensModel",
-            "-XMP:LensMake", "-XMP:LensModel",
-        ]
-        args.extend(str(p) for p in file_paths)
-        try:
-            result = run_exiftool(self.exiftool_path, args)
-            records = json.loads(result.stdout) if result.stdout else []
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-            log.warning("Could not read existing metadata: %s", exc)
-            return []
-        return [self._extract_tags_from_record(rec) for rec in records]
+    def _set_fields_chosen(self, values: dict[str, str]):
+        """Fill the fields with values the user chose (preset or CSV row).
+        Like typed text, they stay put when the selection changes."""
+        for key, _label, var, _combo in self._field_widgets():
+            var.set(values.get(key, ""))
+            self._autofilled_values[key] = None
+
+    def _mark_fields_following_selection(self):
+        """Let the next autofill replace the current field values."""
+        for key, _label, var, _combo in self._field_widgets():
+            self._autofilled_values[key] = var.get()
 
     def _set_field(self, var: tk.StringVar, combo: ttk.Combobox, key: str,
                     display_value: str, dropdown_values: list[str]):
         """Update one field's dropdown list, and its displayed text — but
         only if the current text is blank or matches what we last set
-        programmatically (so a value the user actually typed is left alone)."""
+        programmatically (so a value the user chose is left alone)."""
         combo["values"] = dropdown_values
         current = var.get()
         if not current.strip() or current == self._autofilled_values.get(key):
@@ -1055,29 +1092,38 @@ class CR3LensTagger(tk.Tk):
             self._autofilled_values[key] = display_value
 
     def _autofill_from_existing(self):
-        """Inspect existing metadata across the active file selection (the
-        highlighted subset, or all files if none are highlighted). If every
-        file agrees (or is blank), pre-fill that shared value. If files
+        """Read the existing tags of the active file selection (the
+        highlighted subset, or all files if none are highlighted) on a
+        worker thread, then fill the fields from them (_show_existing_tags)."""
+        self._autofill_after_id = None
+        self._autofill_seq += 1
+        seq = self._autofill_seq
+        active_files = self._get_active_files()
+        if not self.exiftool_path or not active_files:
+            self._sync_preset_label()
+            return
+        exiftool_path = self.exiftool_path
+
+        def done(records, error):
+            if seq != self._autofill_seq:
+                return  # the selection has changed since; a newer read is coming
+            if error:
+                log.warning("Could not read existing metadata: %s", error)
+                self._log(f"Could not read the existing tags ({error}).")
+                return
+            self._show_existing_tags(active_files, records)
+
+        self._run_in_background(lambda: read_existing_tags(exiftool_path, active_files), done)
+
+    def _show_existing_tags(self, active_files: list[Path], records: list[dict]):
+        """If every file agrees, pre-fill that shared value. If files
         disagree, show '<keep>' plus a dropdown of the differing values so
         applying won't clobber files that already have good data."""
-        active_files = self._get_active_files()
-
-        # A preset chosen for the previous batch/selection may not describe
-        # this one — clear it rather than let it look still-applied.
-        self.preset_var.set("")
-
-        if not self.exiftool_path or not active_files:
-            return
-        records = self._read_existing_tags_batch(active_files)
         if not records:
             return
 
         summary = []
-        for key, label, var, combo in (
-            ("focal_length", "Focal Length", self.focal_length_var, self.focal_length_combo),
-            ("lens_maker", "Lens Maker", self.lens_maker_var, self.lens_maker_combo),
-            ("lens_model", "Lens Model", self.lens_model_var, self.lens_model_combo),
-        ):
+        for key, label, var, combo in self._field_widgets():
             distinct = sorted({rec[key] for rec in records if rec.get(key)})
             has_blank = any(not rec.get(key) for rec in records)
 
@@ -1094,8 +1140,9 @@ class CR3LensTagger(tk.Tk):
                 continue
 
             if len(distinct) == 1 and not has_blank:
-                # Every file agrees and none are missing the tag — just fill it in.
-                self._set_field(var, combo, key, distinct[0], distinct)
+                # Every file agrees and none are missing the tag — just fill
+                # it in. <blank> stays available to remove the tag.
+                self._set_field(var, combo, key, distinct[0], distinct + [BLANK_PLACEHOLDER])
                 summary.append(f"{label}={distinct[0]}")
             else:
                 # Either multiple different values, or some files have a
@@ -1111,6 +1158,7 @@ class CR3LensTagger(tk.Tk):
         if summary:
             log.info("Autofill across %d file(s): %s", len(active_files), summary)
             self._log(f"Existing metadata across selected files — {', '.join(summary)}")
+        self._sync_preset_label()
 
     # ---- presets -----------------------------------------------
 
@@ -1118,22 +1166,75 @@ class CR3LensTagger(tk.Tk):
         names = sorted(self.presets.keys())
         self.preset_combo["values"] = names
 
+    def _reload_presets(self):
+        try:
+            self.presets, moved_to = load_presets()
+        except OSError as exc:
+            log.warning("Could not reload presets: %s", exc)
+            return
+        if moved_to:
+            self._log(f"WARNING: the presets file was damaged and has been set aside as {moved_to.name}.")
+        self._refresh_preset_list()
+
+    def _modify_presets(self, change) -> bool:
+        """Apply change(presets) to the presets file (re-read first, so the
+        other copy's additions aren't lost). False if it couldn't be saved."""
+        try:
+            self.presets = update_presets(change)
+        except OSError as exc:
+            log.error("Could not save presets: %s", exc)
+            messagebox.showerror(APP_NAME, f"Could not save presets:\n{exc}")
+            return False
+        self._refresh_preset_list()
+        return True
+
+    def _sync_preset_label(self):
+        """Clear the preset dropdown once the fields no longer hold that
+        preset's values, so a preset never looks applied when it isn't."""
+        preset = self.presets.get(self.preset_var.get())
+        if not preset:
+            self.preset_var.set("")
+            return
+        current = self._field_values()
+        if any(current[k].strip() != str(preset.get(k, "")).strip() for k in FIELDS):
+            self.preset_var.set("")
+
     def _on_preset_selected(self, _event=None):
         name = self.preset_var.get()
         preset = self.presets.get(name)
         if not preset:
             return
-        self.focal_length_var.set(preset.get("focal_length", ""))
-        self.lens_maker_var.set(preset.get("lens_maker", ""))
-        self.lens_model_var.set(preset.get("lens_model", ""))
+        self._set_fields_chosen(preset)
+
+    def _preset_values_from_fields(self, action: str) -> dict | None:
+        """Field values to store in a preset, or None (after telling the
+        user why) if they can't be stored."""
+        values = {k: v.strip() for k, v in self._field_values().items()}
+        if not values["lens_model"]:
+            messagebox.showwarning(APP_NAME, f"Enter a Lens Model before {action} a preset.")
+            return None
+        # A preset holding <keep>/<blank> would later skip or erase that
+        # tag on every file it's applied to.
+        held = placeholder_fields(values)
+        if held:
+            messagebox.showwarning(
+                APP_NAME,
+                f"{', '.join(held)} still shows {KEEP_PLACEHOLDER} or {BLANK_PLACEHOLDER}. "
+                f"Enter a value, or clear the field, before {action} a preset.",
+            )
+            return None
+        if values["focal_length"]:
+            error = validate_focal_length(values["focal_length"])
+            if error:
+                messagebox.showwarning(APP_NAME, error)
+                return None
+        return values
 
     def _save_preset(self):
-        model = self.lens_model_var.get().strip()
-        maker = self.lens_maker_var.get().strip()
-        focal = self.focal_length_var.get().strip()
-        if not model:
-            messagebox.showwarning(APP_NAME, "Enter a Lens Model before saving a preset.")
+        values = self._preset_values_from_fields("saving")
+        if values is None:
             return
+        focal, maker, model = values["focal_length"], values["lens_maker"], values["lens_model"]
         # CSV-built models already start with the maker ("Fuji Fujinon f1.8")
         if maker and model.lower().startswith(maker.lower()):
             default_name = model
@@ -1146,11 +1247,11 @@ class CR3LensTagger(tk.Tk):
             name = name.strip()
         if not name:
             return
-        self.presets[name] = {"focal_length": focal, "lens_maker": maker, "lens_model": model}
-        save_presets(self.presets)
-        self._refresh_preset_list()
+        preset = {"focal_length": focal, "lens_maker": maker, "lens_model": model}
+        if not self._modify_presets(lambda presets: presets.__setitem__(name, preset)):
+            return
         self.preset_var.set(name)
-        log.info("Saved preset '%s': %s", name, self.presets[name])
+        log.info("Saved preset '%s': %s", name, preset)
         self._log(f"Saved preset '{name}'")
 
     def _update_preset(self):
@@ -1158,17 +1259,14 @@ class CR3LensTagger(tk.Tk):
         if not name or name not in self.presets:
             messagebox.showwarning(APP_NAME, "Select a preset from the dropdown to update.")
             return
-        model = self.lens_model_var.get().strip()
-        maker = self.lens_maker_var.get().strip()
-        focal = self.focal_length_var.get().strip()
-        if not model:
-            messagebox.showwarning(APP_NAME, "Enter a Lens Model before updating a preset.")
+        values = self._preset_values_from_fields("updating")
+        if values is None:
             return
         if not messagebox.askyesno(APP_NAME, f"Overwrite preset '{name}' with the current field values?"):
             return
-        self.presets[name] = {"focal_length": focal, "lens_maker": maker, "lens_model": model}
-        save_presets(self.presets)
-        log.info("Updated preset '%s': %s", name, self.presets[name])
+        if not self._modify_presets(lambda presets: presets.__setitem__(name, values)):
+            return
+        log.info("Updated preset '%s': %s", name, values)
         self._log(f"Updated preset '{name}'")
 
     def _delete_preset(self):
@@ -1177,10 +1275,9 @@ class CR3LensTagger(tk.Tk):
             return
         if not messagebox.askyesno(APP_NAME, f"Delete preset '{name}'?"):
             return
-        del self.presets[name]
-        save_presets(self.presets)
+        if not self._modify_presets(lambda presets: presets.pop(name, None)):
+            return
         self.preset_var.set("")
-        self._refresh_preset_list()
         log.info("Deleted preset '%s'", name)
         self._log(f"Deleted preset '{name}'")
 
@@ -1215,8 +1312,7 @@ class CR3LensTagger(tk.Tk):
         self.lens_csv_path = path
         self.csv_lenses = lenses
         self._csv_mtime = self._get_mtime(path)
-        self.config_data["lens_csv_path"] = str(path)
-        save_config(self.config_data)
+        self._save_config({"lens_csv_path": str(path)})
         self.csv_status_var.set(f"{path.name} ({len(lenses)} lenses)")
         self.pick_csv_btn.config(state="normal")
         self.edit_csv_btn.config(state="normal")
@@ -1300,22 +1396,24 @@ class CR3LensTagger(tk.Tk):
         editor = filedialog.askopenfilename(title="Choose a program to edit the CSV", filetypes=filetypes)
         if not editor:
             return
-        self.config_data["csv_editor_path"] = editor
-        save_config(self.config_data)
+        self._save_config({"csv_editor_path": editor})
         log.info("CSV editor set and saved: %s", editor)
         self._open_csv_with(editor)
 
     def _pick_from_csv(self):
         if not self.csv_lenses:
             return
+        self._reload_presets()  # so the "Saved preset" column is current
         lens = LensPickerDialog(self, self.csv_lenses, self.presets, self._px).result
         if not lens:
             return
         # The fields no longer reflect whichever preset was showing
         self.preset_var.set("")
-        self.focal_length_var.set(lens["focal_length"])
-        self.lens_maker_var.set(lens["maker"])
-        self.lens_model_var.set(lens["lens_model"])
+        self._set_fields_chosen({
+            "focal_length": lens["focal_length"],
+            "lens_maker": lens["maker"],
+            "lens_model": lens["lens_model"],
+        })
         log.info("Filled fields from CSV row: %s", lens)
         self._log(f"Filled from lens list: {lens['lens_model']} ({lens['focal']})")
         if lens["is_zoom"]:
@@ -1334,6 +1432,8 @@ class CR3LensTagger(tk.Tk):
         self.log_text.config(state="disabled")
 
     def _apply(self):
+        if self._applying:
+            return
         if not self.exiftool_path:
             messagebox.showerror(APP_NAME, "exiftool was not found. Click 'Locate exiftool...' first.")
             return
@@ -1346,144 +1446,143 @@ class CR3LensTagger(tk.Tk):
             messagebox.showwarning(APP_NAME, "No files are selected to update.")
             return
 
-        def resolve_field(raw_value: str):
-            """Returns ('skip', None) / ('clear', '') / ('write', value)."""
-            value = raw_value.strip()
-            if value == KEEP_PLACEHOLDER:
-                return "skip", None
-            if value == BLANK_PLACEHOLDER:
-                return "clear", ""
-            if not value:
-                return "skip", None
-            return "write", value
+        actions = {key: resolve_field(value) for key, value in self._field_values().items()}
+        # {field: value to write, or "" to clear}; fields not in it are left alone
+        plan = {key: value for key, (action, value) in actions.items() if action in ("write", "clear")}
 
-        focal_action, focal_value = resolve_field(self.focal_length_var.get())
-        maker_action, maker_value = resolve_field(self.lens_maker_var.get())
-        model_action, model_value = resolve_field(self.lens_model_var.get())
-
-        if focal_action == "skip" and maker_action == "skip" and model_action == "skip":
+        if not plan:
             messagebox.showwarning(
                 APP_NAME,
                 "Fill in at least one of Focal Length, Lens Maker, or Lens Model "
-                "(or pick a value from the dropdown instead of leaving it on <keep>).",
+                f"(or pick a value from the dropdown instead of leaving it on {KEEP_PLACEHOLDER}).",
             )
             return
 
-        if focal_action == "write":
-            try:
-                float(focal_value)
-            except ValueError:
-                messagebox.showerror(APP_NAME, "Focal Length must be a number (e.g. 50 or 58.0).")
+        if plan.get("focal_length"):
+            error = validate_focal_length(plan["focal_length"])
+            if error:
+                messagebox.showerror(APP_NAME, error)
                 return
+        if any(ch in value for value in plan.values() for ch in "\r\n"):
+            messagebox.showerror(APP_NAME, "Remove the line breaks from the fields first.")
+            return
 
-        skipped = [label for label, action in (
-            ("Focal Length", focal_action), ("Lens Maker", maker_action), ("Lens Model", model_action)
-        ) if action == "skip"]
-        cleared = [label for label, action in (
-            ("Focal Length", focal_action), ("Lens Maker", maker_action), ("Lens Model", model_action)
-        ) if action == "clear"]
-        if skipped:
-            self._log(f"Leaving unchanged (selection had differing values): {', '.join(skipped)}")
-        if cleared:
-            self._log(f"Clearing (blanking) on all selected files: {', '.join(cleared)}")
+        def labels(wanted: str) -> str:
+            return ", ".join(FIELD_LABELS[k] for k, (action, _) in actions.items() if action == wanted)
 
-        # Group-qualified tags: CR3 files have BOTH a standard EXIF
-        # LensMake/LensModel tag and a separate (non-writable) Canon
-        # MakerNotes copy of the same name. Leaving the group unspecified
-        # lets exiftool pick either one — which is why LensMake/LensModel
-        # writes can silently no-op while FocalLength (only one location)
-        # succeeds. Targeting "EXIF:" explicitly, plus mirroring into XMP
-        # for apps that read lens info from there instead, fixes it.
-        args = ["-m"]  # ignore minor warnings that would otherwise block the write
-        if focal_action != "skip":
-            args.append(f"-EXIF:FocalLength={focal_value}")
-        if maker_action != "skip":
-            args.append(f"-EXIF:LensMake={maker_value}")
-            args.append(f"-XMP-exifEX:LensMake={maker_value}")
-        if model_action != "skip":
-            args.append(f"-EXIF:LensModel={model_value}")
-            args.append(f"-XMP-exifEX:LensModel={model_value}")
-            args.append(f"-XMP-aux:Lens={model_value}")
+        if labels("keep"):
+            self._log(f"Leaving unchanged (selection had differing values): {labels('keep')}")
+        if labels("empty"):
+            self._log(f"Leaving unchanged (field left empty): {labels('empty')}")
+        if labels("clear"):
+            self._log(f"Clearing (blanking) on all selected files: {labels('clear')}")
 
-        if not self.keep_backup_var.get():
-            args.append("-overwrite_original")
+        args = build_write_args(plan, keep_backup=self.keep_backup_var.get())
+        exiftool_path = self.exiftool_path
+        count = len(active_files)
 
-        args.extend(str(p) for p in active_files)
-
+        self._applying = True
         self.apply_btn.config(state="disabled")
-        log.info("Applying metadata to %d file(s): FocalLength=%r(%s) LensMake=%r(%s) LensModel=%r(%s)",
-                  len(active_files),
-                  focal_value, focal_action, maker_value, maker_action, model_value, model_action)
-        self._log(f"Running exiftool on {len(active_files)} file(s)...")
-        self.update_idletasks()
+        log.info("Applying metadata to %d file(s): %s (backup: %s)",
+                 count, plan, self.keep_backup_var.get())
+        self._log(f"Running exiftool on {count} file(s)...")
 
-        try:
-            result = run_exiftool(self.exiftool_path, args)
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.error("Failed to launch exiftool: %s", exc, exc_info=True)
-            self._log(f"ERROR: could not launch exiftool ({exc}). Full details in log file.")
-            messagebox.showerror(APP_NAME, f"Could not launch exiftool:\n{exc}")
-            self.apply_btn.config(state="normal")
-            return
+        def work() -> dict:
+            outcome = {"write": None, "write_error": None, "records": None, "verify_error": None}
+            try:
+                outcome["write"] = run_exiftool(exiftool_path, args, active_files, timeout=write_timeout(count))
+            except OSError as exc:
+                outcome["write_error"] = exc  # exiftool didn't start: nothing to check
+                return outcome
+            except subprocess.SubprocessError as exc:
+                outcome["write_error"] = exc  # timed out: some files may be written
+            # Always read the files back, even if exiftool reported an error:
+            # in a partly failed batch that's how we know which files were written.
+            try:
+                result = run_exiftool(exiftool_path, verify_read_args(plan), active_files,
+                                      timeout=read_timeout(count))
+                outcome["records"] = parse_exiftool_json(result.stdout)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                outcome["verify_error"] = exc
+            return outcome
 
-        if result.stdout:
-            log.info("exiftool stdout: %s", result.stdout.strip())
-            self._log(result.stdout.strip())
-        if result.stderr:
-            log.warning("exiftool stderr: %s", result.stderr.strip())
-            self._log(result.stderr.strip())
+        self._run_in_background(
+            work, lambda outcome, error: self._finish_apply(active_files, plan, outcome, error)
+        )
 
+    def _finish_apply(self, files: list[Path], plan: dict[str, str], outcome: dict | None, error):
+        """Report how the write went, based on what is actually in each file
+        now rather than on exiftool's exit code."""
+        self._applying = False
         self.apply_btn.config(state="normal")
+        if error:
+            raise error  # a bug in the worker; shown by the callback error handler
 
-        if result.returncode == 0:
-            log.info("exiftool completed successfully.")
-            self._log("Done.")
-            self._verify_written_tags(active_files)
-            messagebox.showinfo(APP_NAME, "Metadata written successfully. See log for a per-file verification readout.")
-        else:
-            log.error("exiftool exited with code %d", result.returncode)
-            self._log(f"exiftool exited with code {result.returncode}")
-            messagebox.showerror(APP_NAME, "exiftool reported an error. See the log for details.")
+        write_error = outcome["write_error"]
+        if isinstance(write_error, OSError):
+            log.error("Failed to launch exiftool: %s", write_error)
+            self._log(f"ERROR: could not launch exiftool ({write_error}).")
+            messagebox.showerror(APP_NAME, f"Could not launch exiftool:\n{write_error}")
+            return
+        if write_error:
+            log.error("exiftool did not finish: %s", write_error)
+            self._log(f"ERROR: exiftool did not finish ({write_error}). Checking which files were written...")
 
-    def _verify_written_tags(self, files: list[Path]):
-        """Read back the tags we just wrote, per file and per group, so we
-        can see exactly where the data actually landed (EXIF vs XMP vs
-        nowhere) instead of trusting exiftool's generic success message."""
-        read_args = [
-            "-j", "-G1",
-            "-EXIF:FocalLength", "-EXIF:LensMake", "-EXIF:LensModel",
-            "-XMP:LensMake", "-XMP:LensModel",
-        ]
-        read_args.extend(str(p) for p in files)
-        try:
-            result = run_exiftool(self.exiftool_path, read_args)
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.error("Verification read failed: %s", exc, exc_info=True)
-            self._log(f"(verification read failed: {exc})")
+        write = outcome["write"]
+        if write:
+            if write.stdout.strip():
+                log.info("exiftool stdout: %s", write.stdout.strip())
+                self._log(write.stdout.strip())
+            if write.stderr.strip():
+                log.warning("exiftool stderr: %s", write.stderr.strip())
+                self._log(write.stderr.strip())
+            if write.returncode != 0:
+                log.error("exiftool exited with code %d", write.returncode)
+                self._log(f"exiftool exited with code {write.returncode}")
+
+        if outcome["records"] is None:
+            log.error("Verification read failed: %s", outcome["verify_error"])
+            self._log(f"ERROR: could not read the files back to check them ({outcome['verify_error']}).")
+            messagebox.showerror(
+                APP_NAME,
+                "The files could not be read back, so it isn't known whether the "
+                "metadata was written. See the log for details.",
+            )
             return
 
-        try:
-            records = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            log.error("Could not parse verification JSON: %s", result.stdout)
-            self._log("(could not parse verification output — see log file)")
-            return
-
+        results = check_written(outcome["records"], files, plan)
+        failed = {f: problems for f, problems in results.items() if problems}
         self._log("--- Verification (what's actually in each file now) ---")
-        for rec in records:
-            filename = Path(rec.get("SourceFile", "?")).name
-            fields = {k: v for k, v in rec.items() if k not in ("SourceFile", "ExifTool")}
-            if not fields:
-                self._log(f"{filename}: no lens/focal tags found in EXIF or XMP")
-            else:
-                parts = ", ".join(f"{k}={v}" for k, v in fields.items())
-                self._log(f"{filename}: {parts}")
-            log.info("Verify %s -> %s", filename, fields)
-        self._log("--- end verification ---")
+        for f, problems in results.items():
+            if problems:
+                self._log(f"NOT OK  {f.name}: {'; '.join(problems)}")
+                log.warning("Verification failed for %s: %s", f, problems)
+            elif len(files) <= 25:  # keep the panel readable for big batches
+                self._log(f"OK  {f.name}")
+        verified = len(files) - len(failed)
+        self._log(f"--- {verified} of {len(files)} file(s) verified ---")
+        log.info("Verified %d of %d file(s)", verified, len(files))
+
+        if not failed:
+            # The fields now describe these files, so let them follow the
+            # selection again: selecting other files shows those files' tags.
+            self._mark_fields_following_selection()
+            messagebox.showinfo(APP_NAME, f"Metadata written and verified in {verified} file(s).")
+            return
+        names = [f.name for f in failed][:10]
+        if len(failed) > 10:
+            names.append(f"...and {len(failed) - 10} more")
+        messagebox.showerror(
+            APP_NAME,
+            f"{len(failed)} of {len(files)} file(s) don't contain the expected metadata:\n\n"
+            + "\n".join(names)
+            + "\n\nThe log shows what each of them contains.",
+        )
 
 
 def main(argv: list[str] | None = None):
     args = sys.argv[1:] if argv is None else argv
+    setup_logging()
 
     if "--version" in args:
         # Windowed exe has no console, so show it in a dialog as well.
@@ -1512,7 +1611,7 @@ def main(argv: list[str] | None = None):
             start_in = clean_cli_path(folder) if folder.strip() else None
         elif arg.strip():
             paths.append(clean_cli_path(arg))
-    log.info("Launched with paths: %s, start folder: %s", paths, start_in)
+    log.info("Launched with %d path(s), start folder: %s", len(paths), start_in)
 
     # Become the one open window, or hand our paths to the one already open.
     # When many files are right-clicked at once Explorer starts one copy per

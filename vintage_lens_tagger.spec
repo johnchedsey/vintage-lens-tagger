@@ -14,7 +14,8 @@ from PyInstaller.utils.win32.versioninfo import (
 APP_NAME = "Vintage Lens Tagger"
 
 # Read the version from lens_tagger.py (the single source of truth) without
-# importing it, since importing starts logging.
+# importing it, since that would need tkinter. lens_core.py is picked up
+# automatically as an import of lens_tagger.py.
 VERSION = re.search(
     r'^__version__\s*=\s*"([^"]+)"',
     Path("lens_tagger.py").read_text(encoding="utf-8"),
