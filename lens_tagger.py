@@ -84,7 +84,7 @@ from google_sheets import (
 APP_NAME = "Vintage Lens Tagger"
 # Single source of truth for the version: the PyInstaller spec reads it from
 # here too. Bump it (and CHANGELOG.md) for each release, then tag vX.Y.Z.
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # Running from source (not the built exe) is a dev copy: it's labelled
 # "(dev)" and runs alongside the installed app instead of handing off to it,
