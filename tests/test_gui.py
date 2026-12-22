@@ -1,6 +1,7 @@
 """Regression tests that drive the real window, with exiftool replaced by an
 in-memory fake. Skipped where Tk can't open a window."""
 
+import gc
 import time
 import tkinter as tk
 from pathlib import Path
@@ -81,6 +82,18 @@ SHEET_ID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
 SHEET_ROWS = [["Maker", "Model", "Focal Length", "Aperture"],
               ["KMZ", "Helios 44-2", "58mm", "f2"],
               ["Pentax", "Super-Takumar", "28mm", "f3.5"]]
+
+
+@pytest.fixture(autouse=True)
+def collect_garbage_on_main_thread():
+    """Closed windows are freed by the garbage collector, which can run on
+    any thread. On a worker thread, tkinter waits about a second per variable
+    for a main loop, which these tests don't run, and stalls the worker. So
+    collect only here, after each test's app is gone."""
+    gc.disable()
+    yield
+    gc.enable()
+    gc.collect()
 
 
 def make_app(tmp_path, monkeypatch, config=None, sheets=None):
@@ -358,7 +371,7 @@ def drive_dialog(app, monkeypatch, *steps):
     step that returns False is retried until it doesn't."""
     monkeypatch.setattr(app_module.GoogleSheetDialog, "grab_set", lambda self: None)
     todo = list(steps)
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 15  # only reached if something is stuck
     errors = []
 
     def tick():
