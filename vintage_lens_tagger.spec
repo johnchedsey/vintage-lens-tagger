@@ -14,8 +14,8 @@ from PyInstaller.utils.win32.versioninfo import (
 APP_NAME = "Vintage Lens Tagger"
 
 # Read the version from lens_tagger.py (the single source of truth) without
-# importing it, since that would need tkinter. lens_core.py is picked up
-# automatically as an import of lens_tagger.py.
+# importing it, since that would need tkinter. lens_core.py and
+# google_sheets.py are picked up automatically as imports of lens_tagger.py.
 VERSION = re.search(
     r'^__version__\s*=\s*"([^"]+)"',
     Path("lens_tagger.py").read_text(encoding="utf-8"),
@@ -39,9 +39,18 @@ version_info = VSVersionInfo(
     ],
 )
 
+# Google sign-in for the Google Sheets lens list needs an OAuth client file
+# from Google Cloud Console (see README). It isn't in the repo, so it's
+# bundled only when present; without it the app works but can't use Sheets.
+datas = [("assets/app.ico", "assets")]
+if Path("google_client.json").is_file():
+    datas.append(("google_client.json", "."))
+else:
+    print("NOTE: google_client.json not found; building without Google Sheets support.")
+
 a = Analysis(
     ["lens_tagger.py"],
-    datas=[("assets/app.ico", "assets")],
+    datas=datas,
     excludes=["unittest", "pydoc", "test"],
 )
 pyz = PYZ(a.pure)

@@ -52,12 +52,13 @@ def test_csv_without_header_keeps_first_row():
     assert len(lenses) == 2
 
 
-def test_csv_zoom_and_notes():
-    (lens,) = core.parse_lens_csv("Canon,,100-500mm,F4.5-7.1,RF,,-,\n")
+def test_csv_zoom_and_mount():
+    (lens,) = core.parse_lens_csv("Canon,,100-500mm,F4.5-7.1,RF,my note,Reviewed,Shoot\n")
     assert lens["focal_length"] == "100"
     assert lens["is_zoom"]
     assert lens["lens_model"] == "Canon f4.5-7.1"
-    assert lens["notes"] == "RF · -"
+    assert lens["mount"] == "RF"
+    assert not any("Reviewed" in str(v) or "my note" in str(v) for v in lens.values())
 
 
 def test_csv_engraved_aperture():
