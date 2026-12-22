@@ -23,6 +23,10 @@ logs/
 # Personal lens list CSV
 Current Lenses.csv
 
+# Google OAuth client (bundled into the build, never committed: the repo is public)
+google_client.json
+client_secret*.json
+
 # PyInstaller output (vintage_lens_tagger.spec itself is tracked)
 build/
 dist/

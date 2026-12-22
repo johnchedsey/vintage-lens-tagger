@@ -109,6 +109,8 @@ python -m pytest
 `tests/test_exiftool.py` writes to small generated PNG files with the real
 exiftool and is skipped if exiftool isn't on PATH. `tests/test_gui.py` opens
 the real window with exiftool replaced by a fake.
+`tests/test_google_sheets.py` covers the Google sign-in and sheet reading
+with Google replaced by a fake, so it needs no network or Google account.
 
 ## Using it
 
@@ -117,17 +119,20 @@ the real window with exiftool replaced by a fake.
 2. Optionally pick a **saved lens preset** to auto-fill the fields, or type
    in Focal Length / Lens Maker / Lens Model directly.
    - Or click **Load CSV...** to load a list of the lenses you own (columns:
-     Lens Maker, Lens Model, Focal Length, Aperture; extra columns are shown
-     as notes). **Pick lens from CSV...** opens a searchable list; choosing
+     Lens Maker, Lens Model, Focal Length, Aperture, Lens Mount; any columns
+     after those are ignored). Or click **Google Sheet...** to use the same list kept in
+     Google Sheets (see [Google Sheets lens list](#google-sheets-lens-list)).
+     **Pick lens...** opens a searchable list; choosing
      a row fills Focal Length, Lens Maker, and a Lens Model built from maker,
      model, and aperture (e.g. `Fuji Fujinon f1.8`). Apertures are tidied
      to `f<number>`: `f/2.8`, `1:2.8` (as engraved on the lens), `2,8` and
      `f.2.8` all become `f2.8`, and `f/.95` becomes `f0.95`. All fields stay
      editable. The CSV location is remembered between sessions.
-   - **Edit CSV** opens the lens list in your Windows default app for `.csv`
+   - **Edit list** opens the lens list in your Windows default app for `.csv`
      files, or in a program you choose (e.g. Excel or Notepad++; the choice
      is remembered). Save your changes there, and they load automatically
-     when you switch back to the tagger.
+     when you switch back to the tagger. For a Google Sheet, it opens the
+     sheet in your browser instead.
 3. **Save current as preset** stores whatever's in the fields for reuse next
    time you shoot with that lens (presets persist between sessions, stored in
    `%APPDATA%\CR3LensTagger\presets.json`).
@@ -158,6 +163,95 @@ the real window with exiftool replaced by a fake.
   to files you didn't mean it for.
 - Presets can't hold `<keep>` or `<blank>`; enter a value or leave the field
   empty.
+
+## Google Sheets lens list
+
+Instead of a CSV file, the lens list can be a tab of a Google Sheet, so
+there's only one copy to keep up to date. The sheet stays private: you pick
+it in Google's own file picker, and the app can open only the sheets you've
+picked, nothing else in your Drive. (Google's permission for this also covers
+editing those sheets, but the app only reads them.)
+
+Use the same columns as the CSV (Lens Maker, Lens Model, Focal Length,
+Aperture, Lens Mount), in that order, with or without a header row. The mount
+is only shown when picking a lens. Columns after it are ignored, so you can
+use them for your own notes.
+
+1. Click **Google Sheet...**, then **Choose in browser...**. Your browser
+   opens; sign in to Google, allow access and choose the sheet.
+2. Back in the app, pick the tab with the lens list and click **Use this
+   sheet**.
+3. **Edit list → Open sheet in browser** opens the sheet. Edit it there;
+   when you switch back to the tagger it re-reads the sheet (at most every
+   30 seconds; **Edit list → Refresh now** reads it straight away).
+
+The app keeps a copy of the last read, so the list still works offline or
+if the sign-in has expired (choose the sheet again to sign back in); the line under the buttons says how old it is.
+Renaming the tab or the spreadsheet is fine. **Load CSV...** switches back
+to a CSV file at any time.
+
+Your sign-in is stored in `%APPDATA%\CR3LensTagger\google_token.bin`,
+encrypted so only your Windows account can read it. **Sign out** in the
+Google Sheet window deletes it and tells Google to cancel it. You can also
+remove the app's access at myaccount.google.com → Security → Your
+connections to third-party apps & services.
+
+### One-time Google Cloud setup (for building the app)
+
+Google only lets an app ask for sign-in if the app is registered with
+Google. That registration is free and takes about 10 minutes. You end up
+with one small file, `google_client.json`, that tells Google "this is the
+Vintage Lens Tagger app". It isn't in this repository (the repository is
+public), so you make your own once. Google's pages move around now and
+then; if a button isn't where it says here, use the search bar at the top
+of the console.
+
+**A. Create the app's registration and ID file**
+
+This uses Google's "Personal mode", for apps only you will use. It needs no
+home page, privacy policy or review, and your sign-in doesn't run out after
+7 days as it does for an app in "Testing". Only the Google account that sets
+it up can sign in, and a project can't be switched to or from Personal mode
+later.
+
+1. Go to https://console.cloud.google.com/auth/overview/personal and sign
+   in with the Google account that owns your lens sheet.
+2. Under "Personal mode project", let it create a new project. The default
+   name is `personal-mode-app`.
+3. Application type: **Desktop app**. Leave the AI-powered agent box
+   unticked.
+4. Tick the Terms of Service box and click **Continue**.
+5. In the **OAuth client created** box, click **Download JSON**. Do this
+   now: Google won't let you download the secret again later.
+6. The file lands in Downloads with a long name starting `client_secret_`.
+   Move it to this project folder and rename it to **`google_client.json`**.
+   If Windows hides file extensions, type only `google_client`, otherwise
+   you'll end up with `google_client.json.json`.
+
+**B. Turn on two Google APIs** (one shows the file picker, one reads sheets)
+
+7. Make sure the project picker at the top of the console shows the project
+   from step 2.
+8. In the search bar at the top, type `Google Picker API`, choose it (under
+   Marketplace / APIs) and click **Enable**.
+9. Do the same for `Google Sheets API`.
+
+**C. Use it**
+
+10. Close the tagger if it's open, then run it again (`python lens_tagger.py`).
+    Click **Google Sheet...** → **Choose in browser...**, sign in with the
+    same Google account, allow access and choose your sheet.
+11. To put it in the installed app, rebuild: `.\build.ps1`, then
+    `.\install.ps1`. The build bundles `google_client.json` into the app.
+
+To let other people sign in to your copy, you'd need a separate project with
+the **External** audience, which asks for a home page and privacy policy
+before it can be published.
+
+`google_client.json` is in `.gitignore`, so it isn't committed. Google treats
+a desktop app's client secret as not truly secret (anyone can extract it from
+the exe), so bundling it is normal; what protects your sheets is that each
+person has to sign in and pick a sheet themselves.
 
 ## Notes
 

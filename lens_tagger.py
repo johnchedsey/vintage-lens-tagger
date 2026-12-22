@@ -37,6 +37,7 @@ import queue
 import threading
 import time
 import traceback
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -54,7 +55,9 @@ from lens_core import (
     find_exiftool,
     is_pausing_exiftool,
     load_lens_csv,
+    load_sheet_cache,
     parse_exiftool_json,
+    parse_lens_rows,
     placeholder_fields,
     preset_match_key,
     read_existing_tags,
@@ -66,6 +69,16 @@ from lens_core import (
     validate_focal_length,
     verify_read_args,
     write_timeout,
+    write_sheet_cache,
+)
+from google_sheets import (
+    GoogleError,
+    Offline,
+    SheetsClient,
+    SignInCancelled,
+    SignInRequired,
+    load_client,
+    sheet_url,
 )
 
 APP_NAME = "Vintage Lens Tagger"
@@ -85,6 +98,12 @@ PRESETS_FILE = CONFIG_DIR / "presets.json"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 LOG_DIR = CONFIG_DIR / "logs"
 LOG_FILE = LOG_DIR / "cr3_lens_tagger.log"
+# Google Sheets lens list: the stored (encrypted) sign-in, and the last copy
+# of the sheet so the list shows at once on startup and works offline.
+GOOGLE_TOKEN_FILE = CONFIG_DIR / "google_token.bin"
+SHEET_CACHE_FILE = CONFIG_DIR / "lens_sheet_cache.json"
+# Switching back to the app re-reads the sheet at most this often (seconds).
+SHEET_REFRESH_INTERVAL = 30
 
 RAW_EXTENSIONS = ("*.CR3", "*.cr3", "*.DNG", "*.dng")
 RAW_SUFFIXES = (".cr3", ".dng")
@@ -93,6 +112,9 @@ RAW_SUFFIXES = (".cr3", ".dng")
 # otherwise the folder this script lives in.
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 ICON_FILE = RESOURCE_DIR / "assets" / "app.ico"
+# OAuth client for Google sign-in, from Google Cloud Console. Not in the
+# repo (it's public): build.ps1 bundles it if it's present (see README).
+GOOGLE_CLIENT_FILE = RESOURCE_DIR / "google_client.json"
 
 # Local socket used to keep a single window open: later launches send their
 # paths here instead of opening another window. Dev copies use their own
@@ -424,7 +446,7 @@ class AskStringDialog(tkinter.simpledialog.Dialog):
 
 
 class LensPickerDialog(tk.Toplevel):
-    """Searchable table of lenses from the CSV. Sets self.result to the
+    """Searchable table of lenses from the lens list. Sets self.result to the
     chosen lens dict (or leaves it None if cancelled)."""
 
     COLUMNS = (
@@ -432,13 +454,13 @@ class LensPickerDialog(tk.Toplevel):
         ("model", "Model", 170),
         ("focal", "Focal", 80),
         ("aperture", "Aperture", 80),
-        ("notes", "Notes", 140),
+        ("mount", "Mount", 80),
         ("preset", "Saved preset", 140),
     )
 
     def __init__(self, parent, lenses: list[dict], presets: dict, px):
         super().__init__(parent)
-        self.title("Pick lens from CSV")
+        self.title("Pick lens")
         self.transient(parent)
         self.geometry(f"{px(820)}x{px(480)}")
         self.minsize(px(500), px(300))
@@ -541,6 +563,178 @@ class LensPickerDialog(tk.Toplevel):
         self.destroy()
 
 
+class GoogleSheetDialog(tk.Toplevel):
+    """Choose the Google Sheet (picked in the browser, which also signs in)
+    and the tab holding the lens list. Sets self.result to
+    (spreadsheet_id, gid), or leaves it None.
+
+    Network work runs through the app's run_in_background, whose results
+    arrive on the main thread while this dialog is open."""
+
+    def __init__(self, parent, client: SheetsClient, sheet_id: str | None, gid: int | None,
+                 run_in_background, px):
+        super().__init__(parent)
+        self.title("Google Sheet lens list")
+        self.transient(parent)
+        self.resizable(True, False)
+        self.result = None
+        self.client = client
+        self.run_in_background = run_in_background
+        self._current = (sheet_id, gid)  # the sheet in use when opened
+        self._cancel_pick: threading.Event | None = None
+        self._signing_out = False
+        self._lookup_seq = 0
+        self._sheet_id: str | None = None  # the sheet the tabs are for
+        self._tabs: list[tuple[int, str]] = []
+
+        body = ttk.Frame(self, padding=px(12))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="Sheet:").grid(row=0, column=0, sticky="w", pady=px(4))
+        self.sheet_var = tk.StringVar()
+        ttk.Label(body, textvariable=self.sheet_var, width=40).grid(row=0, column=1, sticky="w", padx=px(6))
+        self.pick_btn = ttk.Button(body, command=self._pick_or_cancel)
+        self.pick_btn.grid(row=0, column=2, sticky="e")
+
+        ttk.Label(body, text="Tab:").grid(row=1, column=0, sticky="w", pady=px(4))
+        self.tab_var = tk.StringVar()
+        self.tab_combo = ttk.Combobox(body, textvariable=self.tab_var, state="disabled", width=30)
+        self.tab_combo.grid(row=1, column=1, sticky="w", padx=px(6))
+
+        self.message_var = tk.StringVar()
+        ttk.Label(body, textvariable=self.message_var, wraplength=px(520), justify="left").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=px((8, 0))
+        )
+
+        btn_row = ttk.Frame(body)
+        btn_row.grid(row=3, column=0, columnspan=3, sticky="ew", pady=px((12, 0)))
+        self.sign_out_btn = ttk.Button(btn_row, text="Sign out", command=self._sign_out)
+        self.sign_out_btn.pack(side="left")
+        ttk.Button(btn_row, text="Cancel", command=self._close).pack(side="right")
+        self.use_btn = ttk.Button(btn_row, text="Use this sheet", command=self._use, state="disabled")
+        self.use_btn.pack(side="right", padx=px(6))
+
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _e: self._close())
+
+        if sheet_id and client.signed_in:
+            self._look_up(sheet_id, gid)
+        elif sheet_id:
+            self._clear_sheet("Not signed in to Google. Choose your sheet again to sign in.")
+        else:
+            self._clear_sheet("Choose the sheet with your lens list. Columns: Lens Maker, Lens Model, "
+                              "Focal Length, Aperture. The app can only open the sheet you choose.")
+        self._update_buttons()
+        self.pick_btn.focus_set()
+        self.grab_set()
+        self.wait_window()
+
+    def _update_buttons(self):
+        picking = self._cancel_pick is not None
+        self.pick_btn.config(text="Stop waiting" if picking else "Choose in browser...",
+                             state="disabled" if self._signing_out else "normal")
+        can_sign_out = self.client.signed_in and not picking and not self._signing_out
+        self.sign_out_btn.config(state="normal" if can_sign_out else "disabled")
+
+    # picking a sheet and signing out
+
+    def _pick_or_cancel(self):
+        if self._cancel_pick is not None:
+            self._cancel_pick.set()
+            return
+        cancel = threading.Event()
+        self._cancel_pick = cancel
+        self._update_buttons()
+        self.message_var.set("A browser window has opened. Sign in to Google there and choose "
+                             "the sheet with your lens list.")
+
+        def done(spreadsheet_id, error):
+            self._cancel_pick = None
+            if not self.winfo_exists():
+                return
+            if isinstance(error, SignInCancelled):
+                self.message_var.set(str(error))
+            elif error is not None:
+                log.warning("Choosing a Google Sheet failed: %s", error,
+                            exc_info=None if isinstance(error, GoogleError) else error)
+                self.message_var.set(f"Could not choose a sheet: {error}")
+            else:
+                current_id, current_gid = self._current
+                self._look_up(spreadsheet_id, current_gid if spreadsheet_id == current_id else None)
+            self._update_buttons()
+
+        self.run_in_background(lambda: self.client.pick_sheet(cancel), done)
+
+    def _sign_out(self):
+        self._signing_out = True
+        self._clear_sheet("Signing out...")
+        self._update_buttons()
+
+        def done(_result, error):
+            self._signing_out = False
+            if error is not None:
+                log.warning("Google sign-out failed: %s", error)
+            if self.winfo_exists():
+                self.message_var.set("Signed out.")
+                self._update_buttons()
+
+        self.run_in_background(self.client.sign_out, done)
+
+    # the chosen sheet and its tabs
+
+    def _clear_sheet(self, message: str):
+        self._lookup_seq += 1  # drop any lookup still running
+        self._sheet_id = None
+        self._tabs = []
+        self.sheet_var.set("(none chosen)")
+        self.tab_var.set("")
+        self.tab_combo.config(values=[], state="disabled")
+        self.use_btn.config(state="disabled")
+        self.message_var.set(message)
+
+    def _look_up(self, spreadsheet_id: str, gid: int | None):
+        """List the sheet's tabs, selecting tab `gid` (or the first)."""
+        self._clear_sheet("Looking up the sheet...")
+        seq = self._lookup_seq
+
+        def done(result, error):
+            if seq != self._lookup_seq or not self.winfo_exists():
+                return
+            if error is not None:
+                log.warning("Could not look up Google Sheet: %s", error,
+                            exc_info=None if isinstance(error, GoogleError) else error)
+                self._clear_sheet(f"Could not read the sheet: {error}")
+                self._update_buttons()  # in case the sign-in was dropped
+                return
+            title, tabs = result
+            if not tabs:
+                self._clear_sheet("That sheet has no tabs.")
+                return
+            self._sheet_id = spreadsheet_id
+            self._tabs = tabs
+            self.sheet_var.set(title or "(untitled)")
+            self.tab_combo.config(values=[t for _, t in tabs], state="readonly")
+            self.tab_var.set(dict(tabs).get(gid, tabs[0][1]))
+            self.use_btn.config(state="normal")
+            if self._cancel_pick is None:  # else keep the browser instructions
+                self.message_var.set("Pick the tab with your lens list, then click 'Use this sheet'.")
+
+        self.run_in_background(lambda: self.client.list_tabs(spreadsheet_id), done)
+
+    def _use(self):
+        gid = next((g for g, t in self._tabs if t == self.tab_var.get()), None)
+        if self._sheet_id is None or gid is None:
+            return
+        self.result = (self._sheet_id, gid)
+        self._close()
+
+    def _close(self):
+        if self._cancel_pick is not None:
+            self._cancel_pick.set()
+        self.destroy()
+
+
 # --------------------------------------------------------------------------
 # Main application
 # --------------------------------------------------------------------------
@@ -592,6 +786,21 @@ class CR3LensTagger(tk.Tk):
         # Modification time of the CSV when it was last loaded, so edits
         # made in an external program are picked up when the app regains focus.
         self._csv_mtime: float | None = None
+        # Where the lens list comes from: "csv" (lens_csv_path) or "sheet"
+        # (a Google Sheet tab). None until one is loaded.
+        self.lens_source: str | None = None
+        self.sheet_id: str | None = None
+        self.sheet_gid: int | None = None
+        self.sheet_name = ""  # "Spreadsheet › Tab", for the status line
+        self._sheet_rows: list[list[str]] | None = None
+        self._sheet_fetched_at: datetime | None = None
+        # Bumped per fetch (and when switching to a CSV) so an older fetch
+        # that finishes late is ignored.
+        self._sheet_seq = 0
+        self._sheet_fetching = False
+        self._sheet_last_fetch = float("-inf")  # time.monotonic()
+        self._sheet_last_error = ""
+        self._sheets_client: SheetsClient | None = None
 
         # Start at the last folder used, falling back to this user's
         # Pictures folder (resolved dynamically, never hardcoded).
@@ -605,7 +814,9 @@ class CR3LensTagger(tk.Tk):
             self._log(note)
 
         saved_csv = self.config_data.get("lens_csv_path")
-        if saved_csv and Path(saved_csv).is_file():
+        if self.config_data.get("lens_source") == "sheet" and self.config_data.get("lens_sheet_id"):
+            self._start_with_saved_sheet()
+        elif saved_csv and Path(saved_csv).is_file():
             self._load_lens_csv(Path(saved_csv), quiet=True)
 
         self.bind("<FocusIn>", self._on_app_focus)
@@ -835,21 +1046,25 @@ class CR3LensTagger(tk.Tk):
         ttk.Button(preset_row, text="Delete preset", command=self._delete_preset).pack(side="left")
 
         csv_row = ttk.Frame(preset_frame)
-        csv_row.pack(fill="x", padx=self._px(8), pady=self._px((4, 8)))
+        csv_row.pack(fill="x", padx=self._px(8), pady=self._px((4, 4)))
         ttk.Label(csv_row, text="Lens list:").pack(side="left")
         ttk.Button(csv_row, text="Load CSV...", command=self._browse_lens_csv).pack(side="left", padx=self._px(6))
+        ttk.Button(csv_row, text="Google Sheet...", command=self._choose_google_sheet).pack(side="left")
         self.pick_csv_btn = ttk.Button(
-            csv_row, text="Pick lens from CSV...", command=self._pick_from_csv, state="disabled"
+            csv_row, text="Pick lens...", command=self._pick_from_csv, state="disabled"
         )
-        self.pick_csv_btn.pack(side="left")
-        self.edit_csv_btn = ttk.Menubutton(csv_row, text="Edit CSV", state="disabled")
+        self.pick_csv_btn.pack(side="left", padx=self._px(6))
+        self.edit_csv_btn = ttk.Menubutton(csv_row, text="Edit list", state="disabled")
         self.edit_csv_menu = tk.Menu(
             self.edit_csv_btn, tearoff=False, postcommand=self._build_edit_csv_menu
         )
         self.edit_csv_btn["menu"] = self.edit_csv_menu
-        self.edit_csv_btn.pack(side="left", padx=self._px(6))
-        self.csv_status_var = tk.StringVar(value="No CSV loaded")
-        ttk.Label(csv_row, textvariable=self.csv_status_var).pack(side="left", padx=self._px(8))
+        self.edit_csv_btn.pack(side="left")
+        # Own line: a sheet's name and its refresh state can be long
+        self.csv_status_var = tk.StringVar(value="No lens list loaded")
+        ttk.Label(preset_frame, textvariable=self.csv_status_var).pack(
+            anchor="w", padx=self._px(8), pady=self._px((0, 8))
+        )
 
         # Metadata fields
         fields_frame = ttk.LabelFrame(self, text="3. Metadata to write")
@@ -1281,10 +1496,11 @@ class CR3LensTagger(tk.Tk):
         log.info("Deleted preset '%s'", name)
         self._log(f"Deleted preset '{name}'")
 
-    # ---- lens list (CSV) -----------------------------------------------
+    # ---- lens list (CSV or Google Sheet) ----------------------------------
 
     def _browse_lens_csv(self):
-        initial = self.lens_csv_path.parent if self.lens_csv_path else self.last_dir
+        saved = self.lens_csv_path or self.config_data.get("lens_csv_path")
+        initial = Path(saved).parent if saved else self.last_dir
         path = filedialog.askopenfilename(
             title="Select lens list CSV",
             initialdir=initial,
@@ -1309,15 +1525,23 @@ class CR3LensTagger(tk.Tk):
                     "Focal Length, Aperture.",
                 )
             return
+        if self.lens_source == "sheet":
+            log.info("Switched lens list from Google Sheet to CSV")
+        self._sheet_seq += 1  # a sheet fetch still running no longer applies
+        self._sheet_fetching = False
+        self.lens_source = "csv"
         self.lens_csv_path = path
-        self.csv_lenses = lenses
         self._csv_mtime = self._get_mtime(path)
-        self._save_config({"lens_csv_path": str(path)})
-        self.csv_status_var.set(f"{path.name} ({len(lenses)} lenses)")
-        self.pick_csv_btn.config(state="normal")
-        self.edit_csv_btn.config(state="normal")
+        self._save_config({"lens_csv_path": str(path), "lens_source": "csv"})
+        self._show_lenses(lenses, f"{path.name} ({len(lenses)} lenses)")
         log.info("Loaded %d lens(es) from %s", len(lenses), path)
         self._log(f"Loaded {len(lenses)} lens(es) from {path.name}")
+
+    def _show_lenses(self, lenses: list[dict], status: str):
+        self.csv_lenses = lenses
+        self.csv_status_var.set(status)
+        self.pick_csv_btn.config(state="normal" if lenses else "disabled")
+        self.edit_csv_btn.config(state="normal")
 
     @staticmethod
     def _get_mtime(path: Path) -> float | None:
@@ -1328,8 +1552,13 @@ class CR3LensTagger(tk.Tk):
 
     def _on_app_focus(self, event):
         # FocusIn fires for every widget; only react when the app as a whole
-        # comes back to the foreground (e.g. after editing the CSV elsewhere).
-        if event.widget is not self or not self.lens_csv_path:
+        # comes back to the foreground (e.g. after editing the list elsewhere).
+        if event.widget is not self:
+            return
+        if self.lens_source == "sheet":
+            self._refresh_lens_sheet()
+            return
+        if not self.lens_csv_path:
             return
         mtime = self._get_mtime(self.lens_csv_path)
         if mtime is None or mtime == self._csv_mtime:
@@ -1342,6 +1571,10 @@ class CR3LensTagger(tk.Tk):
     def _build_edit_csv_menu(self):
         menu = self.edit_csv_menu
         menu.delete(0, "end")
+        if self.lens_source == "sheet":
+            menu.add_command(label="Open sheet in browser", command=self._open_sheet_in_browser)
+            menu.add_command(label="Refresh now", command=lambda: self._refresh_lens_sheet(user_initiated=True))
+            return
         default_label = "Open in Windows default app" if os.name == "nt" else "Open in default app"
         menu.add_command(label=default_label, command=self._open_csv_default)
         editor = self.config_data.get("csv_editor_path")
@@ -1351,6 +1584,179 @@ class CR3LensTagger(tk.Tk):
                 command=lambda: self._open_csv_with(editor),
             )
         menu.add_command(label="Open with another program...", command=self._choose_csv_editor)
+
+    # Google Sheet
+
+    def _sheets(self) -> SheetsClient | None:
+        """The Google Sheets client, or None if this build has no OAuth
+        client file. Created on first use, so the stored sign-in is only
+        read when a sheet is actually used."""
+        if self._sheets_client is None:
+            client = load_client(GOOGLE_CLIENT_FILE)
+            if client is None:
+                return None
+            self._sheets_client = SheetsClient(client, GOOGLE_TOKEN_FILE)
+        return self._sheets_client
+
+    def _choose_google_sheet(self):
+        client = self._sheets()
+        if client is None:
+            log.warning("Google Sheet chosen, but %s is missing or invalid", GOOGLE_CLIENT_FILE)
+            messagebox.showinfo(
+                APP_NAME,
+                "Google Sheets isn't set up in this copy of the app: it needs a "
+                "google_client.json from Google Cloud Console.\n\n"
+                "See 'Google Sheets lens list' in the README.",
+            )
+            return
+        dialog = GoogleSheetDialog(self, client, self.sheet_id, self.sheet_gid,
+                                   self._run_in_background, self._px)
+        if dialog.result:
+            spreadsheet_id, gid = dialog.result
+            self._refresh_lens_sheet(spreadsheet_id, gid, user_initiated=True)
+        elif self.lens_source == "sheet":
+            # They may have signed in or out in the dialog
+            if client.signed_in:
+                self._refresh_lens_sheet(force=True)
+            else:
+                self._show_sheet_status("signed out of Google")
+
+    def _start_with_saved_sheet(self):
+        """On startup: show the cached copy at once, then refresh it."""
+        self.lens_source = "sheet"
+        self.sheet_id = self.config_data["lens_sheet_id"]
+        self.sheet_gid = self.config_data.get("lens_sheet_gid")
+        self.sheet_name = self.config_data.get("lens_sheet_name", "")
+        cache = load_sheet_cache(SHEET_CACHE_FILE, self.sheet_id, self.sheet_gid)
+        if cache:
+            self._sheet_rows = cache["rows"]
+            self.sheet_name = cache.get("name") or self.sheet_name
+            try:
+                self._sheet_fetched_at = datetime.fromisoformat(cache.get("fetched_at", ""))
+            except ValueError:
+                self._sheet_fetched_at = None
+        self._show_sheet_status("loading...")
+        self._refresh_lens_sheet(force=True)
+
+    def _show_sheet_status(self, note: str = ""):
+        """Show the current sheet's lenses (from the last successful read),
+        with a note such as why it couldn't be refreshed."""
+        lenses = parse_lens_rows(self._sheet_rows) if self._sheet_rows is not None else []
+        name = self.sheet_name or "Google Sheet"
+        status = f"Google Sheet: {name} ({len(lenses)} lenses"
+        if self._sheet_fetched_at and note:
+            status += f", copy from {self._sheet_fetched_at:%b %d %H:%M}"
+        status += ")"
+        if note:
+            status += f" — {note}"
+        self._show_lenses(lenses, status)
+
+    def _refresh_lens_sheet(self, spreadsheet_id: str | None = None, gid: int | None = None,
+                            user_initiated: bool = False, force: bool = False):
+        """Read the sheet in the background. With an id, that sheet becomes
+        the lens list once it has been read successfully; without one, the
+        current sheet is re-read (at most every SHEET_REFRESH_INTERVAL
+        seconds unless forced or user_initiated). Only user_initiated reads
+        show popups; the rest report in the status line and the log."""
+        switching = spreadsheet_id is not None
+        if not switching:
+            if self.lens_source != "sheet" or not self.sheet_id:
+                return
+            if not (user_initiated or force):
+                if self._sheet_fetching:
+                    return
+                if time.monotonic() - self._sheet_last_fetch < SHEET_REFRESH_INTERVAL:
+                    return
+            spreadsheet_id, gid = self.sheet_id, self.sheet_gid
+        client = self._sheets()
+        if client is None:
+            self._sheet_fetch_failed(
+                GoogleError("Google Sheets isn't set up in this copy of the app (see the README)."),
+                user_initiated)
+            return
+        if not client.signed_in and not user_initiated:
+            self._sheet_fetch_failed(SignInRequired("Not signed in to Google."), False)
+            return
+
+        self._sheet_seq += 1
+        seq = self._sheet_seq
+        self._sheet_fetching = True
+        self._sheet_last_fetch = time.monotonic()
+        log.info("Reading Google Sheet %s (tab %s)", spreadsheet_id, gid)
+
+        def done(sheet, error):
+            if seq != self._sheet_seq:
+                return  # superseded by a later read, or switched to a CSV
+            self._sheet_fetching = False
+            if error is not None:
+                self._sheet_fetch_failed(error, user_initiated)
+                return
+            self._sheet_fetched(sheet, switching, user_initiated)
+
+        self._run_in_background(lambda: client.fetch_rows(spreadsheet_id, gid), done)
+
+    def _sheet_fetched(self, sheet, switching: bool, user_initiated: bool):
+        name = f"{sheet.title} › {sheet.tab}" if sheet.title else sheet.tab
+        lenses = parse_lens_rows(sheet.rows)
+        if not lenses:
+            message = (f"No lenses found in '{name}'. Expected columns: Lens Maker, "
+                       "Lens Model, Focal Length, Aperture.")
+            log.warning(message)
+            if user_initiated:
+                messagebox.showwarning(APP_NAME, message)
+            if not switching:
+                self._show_sheet_status("no lenses found in the sheet")
+            return
+        changed = (switching or self.lens_source != "sheet" or sheet.rows != self._sheet_rows
+                   or name != self.sheet_name)
+        self.lens_source = "sheet"
+        self.sheet_id, self.sheet_gid, self.sheet_name = sheet.spreadsheet_id, sheet.gid, name
+        self._sheet_rows = sheet.rows
+        self._sheet_fetched_at = datetime.now()
+        self._sheet_last_error = ""
+        if switching:
+            self._save_config({
+                "lens_source": "sheet",
+                "lens_sheet_id": sheet.spreadsheet_id,
+                "lens_sheet_gid": sheet.gid,
+                "lens_sheet_name": name,
+            })
+        try:
+            write_sheet_cache(SHEET_CACHE_FILE, sheet.spreadsheet_id, sheet.gid, name, sheet.rows)
+        except OSError as exc:
+            log.warning("Could not save lens sheet cache: %s", exc)
+        self._show_lenses(lenses, f"Google Sheet: {name} ({len(lenses)} lenses, "
+                                  f"updated {self._sheet_fetched_at:%H:%M})")
+        if changed or user_initiated:
+            log.info("Loaded %d lens(es) from Google Sheet %s", len(lenses), name)
+            self._log(f"Loaded {len(lenses)} lens(es) from Google Sheet {name}")
+
+    def _sheet_fetch_failed(self, error: BaseException, user_initiated: bool):
+        if isinstance(error, GoogleError):
+            log.warning("Could not read Google Sheet: %s", error)
+        else:
+            log.error("Could not read Google Sheet", exc_info=error)
+        if isinstance(error, SignInRequired):
+            note = "sign in again with 'Google Sheet...'"
+        elif isinstance(error, Offline):
+            note = "offline"
+        else:
+            note = "could not refresh (see Log)"
+        message = str(error)
+        if user_initiated:
+            extra = "\n\nUse 'Google Sheet...' to sign in." if isinstance(error, SignInRequired) else ""
+            messagebox.showerror(APP_NAME, f"Could not read the Google Sheet:\n{message}{extra}")
+        elif message != self._sheet_last_error:
+            self._log(f"Google Sheet not refreshed: {message}")
+        self._sheet_last_error = message
+        if self.lens_source == "sheet":
+            self._show_sheet_status(note)
+
+    def _open_sheet_in_browser(self):
+        if not self.sheet_id:
+            return
+        webbrowser.open(sheet_url(self.sheet_id, self.sheet_gid))
+        self._log("Opened the lens sheet in your browser — changes load when you return here")
 
     def _csv_to_edit(self) -> Path | None:
         if self.lens_csv_path and self.lens_csv_path.is_file():

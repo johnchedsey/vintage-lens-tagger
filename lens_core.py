@@ -1,6 +1,6 @@
 """
 Non-GUI logic for Vintage Lens Tagger: settings files, exiftool calls, the
-lens list CSV, and checking what was written.
+lens list (CSV, or rows from a Google Sheet), and checking what was written.
 
 Nothing here imports tkinter or touches the disk on import, so it can be
 tested on its own (see tests/).
@@ -398,14 +398,20 @@ def normalize_aperture(value: str) -> str:
 
 
 def parse_lens_csv(text: str) -> list[dict]:
-    """Parse a lens list with columns: Maker, Model, Focal Length, Aperture,
-    followed by any number of extra columns (shown as notes). The first
+    """Parse a lens list CSV (see parse_lens_rows)."""
+    return parse_lens_rows(csv.reader(text.splitlines()))
+
+
+def parse_lens_rows(rows) -> list[dict]:
+    """Parse a lens list (rows of cell text, from a CSV or a Google Sheet)
+    with columns: Maker, Model, Focal Length, Aperture, Mount. Any further
+    columns are the user's own and are ignored. Rows may be short. The first
     non-empty row is skipped as a header if its focal length has no digits."""
     lenses = []
     seen_first_row = False
-    for row in csv.reader(text.splitlines()):
-        cells = [c.strip() for c in row] + [""] * 4
-        maker, model, focal, aperture = cells[:4]
+    for row in rows:
+        cells = [str(c).strip() for c in row] + [""] * 5
+        maker, model, focal, aperture, mount = cells[:5]
         if not maker and not model:
             continue
         is_first_row = not seen_first_row
@@ -418,7 +424,7 @@ def parse_lens_csv(text: str) -> list[dict]:
             "model": model,
             "focal": focal,
             "aperture": aperture,
-            "notes": " · ".join(c for c in cells[4:] if c),
+            "mount": mount,  # only shown in the picker, never written
             # Lens Model tag: maker + model + aperture, e.g. "Fuji Fujinon f1.8"
             "lens_model": " ".join(p for p in (maker, model, aperture) if p),
             # Wide end for zooms ("35-105mm" -> "35"); the tag must be a number
@@ -435,3 +441,31 @@ def load_lens_csv(path: Path) -> list[dict]:
     except UnicodeDecodeError:
         text = path.read_text(encoding="cp1252")
     return parse_lens_csv(text)
+
+
+def load_sheet_cache(path: Path, spreadsheet_id: str, gid) -> dict | None:
+    """The last copy of a Google Sheet lens list saved by write_sheet_cache,
+    if it is for this sheet and tab; None otherwise. Lets the list show at
+    once on startup and when Google can't be reached."""
+    try:
+        data, _ = read_json(path)
+    except OSError as exc:
+        log.warning("Could not read lens sheet cache %s: %s", path, exc)
+        return None
+    if data.get("spreadsheet_id") != spreadsheet_id or data.get("gid") != gid:
+        return None
+    rows = data.get("rows")
+    if not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
+        return None
+    return data
+
+
+def write_sheet_cache(path: Path, spreadsheet_id: str, gid: int, name: str,
+                      rows: list[list[str]]) -> None:
+    write_json(path, {
+        "spreadsheet_id": spreadsheet_id,
+        "gid": gid,
+        "name": name,
+        "rows": rows,
+        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+    })

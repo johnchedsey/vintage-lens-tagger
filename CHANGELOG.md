@@ -10,6 +10,18 @@ properties pick up the new number when you rebuild.
 
 ## [Unreleased]
 
+- The lens list can come from a Google Sheet instead of a CSV file
+  (**Google Sheet...**): choose the sheet in Google's file picker, then the
+  tab. The app can open only the sheets you choose. The sheet is re-read
+  when you switch back to the app, and the last copy is kept for when you're offline. Needs a
+  `google_client.json` from Google Cloud Console at build time; see the
+  README.
+- "Pick lens from CSV..." is now **Pick lens...** and "Edit CSV" is now
+  **Edit list**, since they work for both kinds of list. The lens list's
+  status has its own line.
+- The lens picker shows the mount (fifth column) instead of combining all
+  extra columns as notes. Columns after the mount are ignored.
+
 ## [0.2.0] - 2026-12-20
 
 - Backups (`_original` files) are on by default, as the README says, and the
